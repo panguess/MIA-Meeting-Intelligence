@@ -649,9 +649,11 @@
       : !net.ok ? net.msg
       : limit ? limitMsg(net.limitTill)
       : oa.why && oa.rest > Date.now() && getOpenAIKey() && (recordingNow() || running) ? oa.why + ". Using Groq's Whisper for now. Nothing is lost." : "";
-    $("netText").textContent = text;
+    const credit = !text && !recordingNow() ? creditNotice() : "";
+    $("netText").textContent = text || credit;
+    $("netCredit").classList.toggle("hidden", !credit);
     $("netSetup").classList.toggle("hidden", !!getKey());
-    bar.classList.toggle("hidden", !text);
+    bar.classList.toggle("hidden", !(text || credit));
   }
   const limitMsg = till => "Groq's free limit is used up for now. MIA continues by itself at about " + new Date(till).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) + ". Everything so far is saved.";
 
@@ -825,7 +827,58 @@
   const OPENAI_KEY = "mia-openai-key";
   const getOpenAIKey = () => { try { return localStorage.getItem(OPENAI_KEY) || ""; } catch { return ""; } };
   const NO_CREDIT = "the account has no credit left. Add credit at platform.openai.com → Billing";
-  async function openaiFile(blob, attempt = 0) {
+  // OpenAI has no way for an app to read the remaining credit (checked 22 Dec
+  // 2026), so MIA counts down from the balance the user typed in. It is an
+  // estimate: other use of the same OpenAI account isn't seen here.
+  const OA_LEFT = "mia-openai-credit";      // US dollars left, by MIA's count
+  const OA_EMPTY = "mia-openai-empty";      // "1" once OpenAI itself said: no credit
+  const OA_LOW_HOURS = 3;
+  const OA_REPORT_USD = 0.15;               // upper end of "3-5 THB each"
+  // Official prices per minute of audio, checked 22 Dec 2026.
+  const oaPerMinute = m => /mini/i.test(m) ? 0.003 : /^gpt-4o-transcribe/i.test(m) ? 0.006 : 0.0045;
+  const lsGet = k => { try { return localStorage.getItem(k); } catch { return null; } };
+  const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+  const creditLeft = () => { const v = parseFloat(lsGet(OA_LEFT)); return v >= 0 ? v : null; };
+  const creditEmpty = () => lsGet(OA_EMPTY) === "1";
+  const creditHours = () => { const v = creditLeft(); return v == null ? null : v / (oaPerMinute(useModel("openai")) * 60); };
+  const hoursText = h => h >= 10 ? Math.round(h) + " hours" : h >= 1 ? (Math.floor(h * 2) / 2) + (h < 1.5 ? " hour" : " hours") : Math.floor(h * 60 / 5) * 5 + " minutes";
+  function creditUsed(usd) {
+    // It answers again after "no credit": topped up, by an amount MIA doesn't know.
+    if (creditEmpty()) { lsSet(OA_EMPTY, null); lsSet(OA_LEFT, null); }
+    const v = creditLeft();
+    if (v != null) lsSet(OA_LEFT, String(Math.max(0, v - usd)));
+    renderCredit();
+  }
+  function creditGone() {
+    lsSet(OA_EMPTY, "1");
+    if (creditLeft() != null) lsSet(OA_LEFT, "0");
+    renderCredit();
+  }
+  // Shown before recording. Never blocks it: Groq takes over when credit ends.
+  function creditNotice() {
+    if (!getOpenAIKey()) return "";
+    if (creditEmpty()) return "OpenAI credit has run out. You can still record: Groq's free Whisper transcribes, less accurately, until you top up.";
+    const h = creditHours();
+    if (h == null || h >= OA_LOW_HOURS) return "";
+    return (h * 60 < 5 ? "OpenAI credit is probably used up (estimate)." : "OpenAI credit is running low: about " + hoursText(h) + " of recording left (estimate).") + " Top up before a long meeting. If it runs out, Groq takes over.";
+  }
+  function renderCredit() {
+    const el = $("oaCreditNote");
+    if (el) {
+      const h = creditHours();
+      el.textContent = creditEmpty() ? "OpenAI says there is no credit left. After topping up, type the new balance here."
+        : h == null ? "Not set. Type the balance shown on OpenAI's Billing page and MIA warns you when under " + OA_LOW_HOURS + " hours are left."
+        : "About $" + creditLeft().toFixed(2) + " left" + (h * 60 < 5 ? "" : " = " + hoursText(h) + " of recording") + ". Estimate from MIA's own use. Type the new balance after each top-up.";
+      const st = $("oaState");
+      st.textContent = !getOpenAIKey() ? "Off" : creditEmpty() ? "No credit" : h == null ? "On · credit not set" : h * 60 < 5 ? "On · credit probably used up" : "On · about " + hoursText(h) + " left";
+      $("stOa").classList.toggle("ok", !!getOpenAIKey() && !creditEmpty());
+      $("oaCreditRow").classList.toggle("hidden", !getOpenAIKey());
+    }
+    renderNet();
+  }
+  const isNoCredit = (status, err) => status === 402 || (status === 429 || status === 403 || status === 400) && /insufficient_quota|exceeded your current quota|billing|credit/i.test([err && err.message, err && err.code, err && err.type].join(" "));
+  // seconds: length of the audio, for the credit estimate.
+  async function openaiFile(blob, seconds, attempt = 0) {
     const form = new FormData();
     form.append("file", blob, fileName(blob));
     const model = useModel("openai");
@@ -847,7 +900,7 @@
       res = await fetch(OPENAI + "/audio/transcriptions", { method: "POST", headers: { Authorization: "Bearer " + getOpenAIKey() }, body: form, signal: ctl.signal });
     } catch (e) {
       // One dropped request must not switch OpenAI off: try once more.
-      if (attempt < 1 && e.name !== "AbortError") { await sleep(1500); return openaiFile(blob, attempt + 1); }
+      if (attempt < 1 && e.name !== "AbortError") { await sleep(1500); return openaiFile(blob, seconds, attempt + 1); }
       throw e;
     } finally { clearTimeout(timer); }
     const data = await res.json().catch(() => ({}));
@@ -855,18 +908,19 @@
     if (!res.ok && /model/i.test(msg) && (res.status === 400 || res.status === 404) && model !== "gpt-4o-transcribe") {
       models.openai = model === MODEL_PREFS.openai.def ? "gpt-4o-transcribe" : MODEL_PREFS.openai.def;
       try { localStorage.setItem("mia-models", JSON.stringify(models)); } catch {}
-      return openaiFile(blob, attempt);
+      return openaiFile(blob, seconds, attempt);
     }
-    if (res.status === 429 && /quota|billing|credit/i.test(msg + ((data.error && data.error.code) || ""))) throw new Error(NO_CREDIT);
-    if ((res.status === 429 || res.status >= 500) && attempt < 4) { await sleep(4000 * (attempt + 1)); return openaiFile(blob, attempt + 1); }
+    if (!res.ok && isNoCredit(res.status, data.error)) { creditGone(); throw new Error(NO_CREDIT); }
+    if ((res.status === 429 || res.status >= 500) && attempt < 4) { await sleep(4000 * (attempt + 1)); return openaiFile(blob, seconds, attempt + 1); }
     if (res.status === 401) throw new Error("OpenAI didn't accept the key");
     if (!res.ok) throw new Error(msg || "OpenAI " + res.status);
+    creditUsed((seconds || 0) / 60 * oaPerMinute(model));
     return (data.text || "").trim();
   }
   // 30-second pieces, 4 at a time: fine time stamps and fast on long meetings.
-  async function openaiPart(p) {
+  async function openaiPart(p, seconds) {
     // Not decodable on this iPhone: OpenAI reads the original m4a itself.
-    if (!p.samples) { const text = await openaiFile(p.blob); return text ? "[" + stamp(p.offset) + "] " + text : ""; }
+    if (!p.samples) { const text = await openaiFile(p.blob, seconds); return text ? "[" + stamp(p.offset) + "] " + text : ""; }
     const step = 30 * p.rate, jobs = [];
     for (let s = 0, k = 0; s < p.samples.length; s += step, k++) jobs.push({ k, s });
     const out = new Array(jobs.length);
@@ -874,7 +928,8 @@
     const worker = async () => {
       while (next < jobs.length) {
         const j = jobs[next++];
-        const text = await openaiFile(wav(p.samples.subarray(j.s, Math.min(p.samples.length, j.s + step)), p.rate));
+        const cut = p.samples.subarray(j.s, Math.min(p.samples.length, j.s + step));
+        const text = await openaiFile(wav(cut, p.rate), cut.length / p.rate);
         out[j.k] = text ? "[" + stamp(p.offset + j.k * 30) + "] " + text : "";
       }
     };
@@ -1045,9 +1100,11 @@
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const msg = (data.error && data.error.message) || "error " + res.status;
+      if (isNoCredit(res.status, data.error)) { creditGone(); throw new Error(NO_CREDIT); }
       if ((res.status === 400 || res.status === 404) && /model/i.test(msg) && model !== MODEL_PREFS.openaiLlm.def) { dropModel("openaiLlm"); return openaiChat(system, user, MODEL_PREFS.openaiLlm.def); }
       throw new Error(msg);
     }
+    creditUsed(OA_REPORT_USD);
     const out = ((data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || "").trim();
     if (!out) throw new Error("empty answer");
     return out;
@@ -1161,7 +1218,7 @@
     try {
       const sp = await splitAudio(await ensureAudio(job));
       const parts = [];
-      for (let i = 0; i < sp.count; i++) parts.push(await openaiPart(sp.part(i)));
+      for (let i = 0; i < sp.count; i++) parts.push(await openaiPart(sp.part(i), job.duration));
       res.openai = { text: parts.filter(Boolean).join("\n") || "(OpenAI heard nothing)" };
       diag("Compare ears: OpenAI heard " + res.openai.text.length + " characters, free " + res.free.text.length);
     } catch (e) { res.openai = { error: why(e, "OpenAI") }; }
@@ -1258,7 +1315,7 @@
           const heard = m => { job.heardBy = [...new Set([...(job.heardBy || []), m])]; };
           let best = null;
           for (let round = 0; best == null && getOpenAIKey() && oa.rest < Date.now(); round++) {
-            try { best = await openaiPart(p); oa.why = ""; renderNet(); }
+            try { best = await openaiPart(p, job.duration || 120); oa.why = ""; renderNet(); }
             catch (e) {
               // Is the whole connection down? Then wait for it instead of blaming OpenAI.
               if (round < 3 && (e instanceof TypeError || e.name === "AbortError")) { await probe(); if (!net.ok) { await reachable(); continue; } }
@@ -1952,7 +2009,7 @@
       render();
       if (TRANSCRIBER.ready && job.transcriptComplete) processJob(job);
     });
-    const oaState = () => { $("oaState").textContent = getOpenAIKey() ? "On" : "Off"; $("oaBrain").checked = brainOn(); $("oaBrainRow").classList.toggle("hidden", !getOpenAIKey()); $("stOa").classList.toggle("ok", !!getOpenAIKey()); $("oaToggle").textContent = getOpenAIKey() ? "Change key" : "Add key"; };
+    const oaState = () => { $("oaBrain").checked = brainOn(); $("oaBrainRow").classList.toggle("hidden", !getOpenAIKey()); $("oaRemove").classList.toggle("hidden", !getOpenAIKey()); $("oaToggle").textContent = getOpenAIKey() ? "Manage" : "Add key"; renderCredit(); };
     $("oaBrain").addEventListener("change", e => {
       try { e.target.checked ? localStorage.setItem(BRAIN_KEY, "1") : localStorage.removeItem(BRAIN_KEY); } catch {}
       if (e.target.checked) refreshModels(true);
@@ -1960,12 +2017,37 @@
       toast(e.target.checked ? "OpenAI now writes the reports (about 3-5 THB each)." : "Reports use the free brain.");
     });
     oaState();
+    const oaKeyChanged = msg => {
+      oa.rest = 0; oa.why = ""; lsSet(OA_EMPTY, null);
+      $("oaKey").value = ""; $("oaTestNote").textContent = ""; oaState(); refreshModels(true); renderModels();
+      toast(msg);
+    };
     $("oaSave").addEventListener("click", () => {
       const v = $("oaKey").value.trim();
-      try { if (v) localStorage.setItem(OPENAI_KEY, v); else localStorage.removeItem(OPENAI_KEY); } catch {}
-      oa.rest = 0; oa.why = "";
-      $("oaKey").value = ""; oaState(); renderNet(); $("oaEdit").classList.add("hidden"); $("oaToggle").setAttribute("aria-expanded", "false"); refreshModels(true); renderModels();
-      toast(v ? "OpenAI on. It now transcribes new recordings (paid, about 10 THB per hour)." : "OpenAI off. Groq's Whisper transcribes.");
+      // An empty box must never delete the saved key: that is what Remove key is for.
+      if (!v) return toast(getOpenAIKey() ? "The box is empty. Your saved key is unchanged." : "Paste a key first.");
+      lsSet(OPENAI_KEY, v);
+      if (getOpenAIKey() !== v) return toast("This browser couldn't save the key.");
+      oaKeyChanged("OpenAI on. It now transcribes new recordings (paid, about 10 THB per hour).");
+    });
+    $("oaRemove").addEventListener("click", () => {
+      if (!window.confirm("Remove the OpenAI key from this iPhone? Groq's free Whisper will transcribe instead.")) return;
+      lsSet(OPENAI_KEY, null); lsSet(OA_LEFT, null);
+      oaKeyChanged("OpenAI off. Groq's Whisper transcribes.");
+      $("oaEdit").classList.add("hidden"); $("oaToggle").setAttribute("aria-expanded", "false");
+    });
+    $("oaCreditSave").addEventListener("click", () => {
+      const raw = $("oaCredit").value.replace(/[\s$]|USD/gi, "").replace(/^(\d+),(\d{1,2})$/, "$1.$2");
+      if (!/^\d{1,4}(\.\d+)?$/.test(raw)) return toast("Type the balance in US dollars, e.g. 4.87");
+      lsSet(OA_LEFT, raw); lsSet(OA_EMPTY, null);
+      oa.rest = 0; oa.why = "";   // topped up: try OpenAI again right away
+      $("oaCredit").value = ""; renderCredit();
+      toast("Balance saved.");
+    });
+    $("netCredit").addEventListener("click", () => {
+      $("settingsDialog").showModal();
+      $("oaEdit").classList.remove("hidden"); $("oaToggle").setAttribute("aria-expanded", "true");
+      $("oaCreditRow").scrollIntoView({ block: "center" });
     });
     // Checks, from this browser, whether OpenAI answers: first the key, then
     // a 1-second silent clip (costs well under 1 satang).
@@ -1981,7 +2063,7 @@
         const r = await step("Key check", () => fetch(OPENAI + "/models", { headers: { Authorization: "Bearer " + getOpenAIKey() } }));
         if (r.status === 401) throw new Error("Key check: OpenAI didn't accept the key");
         if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error("Key check: HTTP " + r.status + " " + ((d.error && d.error.message) || "")); }
-        try { await openaiFile(wav(new Float32Array(16000), 16000)); }
+        try { await openaiFile(wav(new Float32Array(16000), 16000), 1); }
         catch (e) {
           if (e.message === NO_CREDIT) throw new Error("The connection and the key work, but " + NO_CREDIT + ".");
           if (e instanceof TypeError) throw new Error("This iPhone reaches OpenAI and the key works, but sending audio was blocked (" + e.message + "). MIA uses Groq's Whisper instead.");
