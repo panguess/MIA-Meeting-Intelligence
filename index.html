@@ -91,12 +91,11 @@
     .hero .notice{color:var(--ink);border:var(--line)}
     #reminder{margin:0 0 12px}
 
-    /* Title field */
+    /* Text fields */
     .field-label{display:block;font-size:14px;font-weight:800;margin:0 4px 6px}
     .field{width:100%;border:var(--line);background:#fff;border-radius:18px;padding:14px 16px;font-size:16px;font-weight:700;outline:none}
     .field::placeholder{color:#9c8079}
     .field:disabled{opacity:.6}
-    .title-block{margin-bottom:14px}
 
     /* Stats */
     .stats{display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-bottom:14px}
@@ -178,7 +177,6 @@
     .row-text strong{display:block;font-family:var(--display);font-weight:600;font-size:17px}
     .row-text span{display:block;color:var(--muted);font-size:14px;margin-top:2px}
     .divider{height:0;border-top:2px dashed var(--sand);margin:16px 0}
-    #fileInput{display:none}
 
     .foot{text-align:center;color:var(--muted);font-size:12px;line-height:1.6;padding:6px 12px 0}
     .foot p{margin:0 0 8px}
@@ -386,8 +384,6 @@
     .gear{width:44px;height:44px;border-radius:50%;border:var(--line);background:#fff;color:var(--ink);display:grid;place-items:center;flex:none;position:relative}
     .gear.dot::after{content:"";position:absolute;top:6px;right:6px;width:10px;height:10px;border-radius:50%;background:var(--coral);border:2px solid #fff}
     .top{margin:10px 0 18px}.top h1{font-size:28px}
-    .title-block{margin-bottom:6px}
-    .import-link{display:block;margin:0 auto 26px}
     .plain{margin-bottom:18px}
     .plain .section-head{margin-bottom:10px}
     .drop{padding:28px 20px;gap:16px;margin-bottom:26px}
@@ -508,13 +504,6 @@
 
   <div class="live-box hidden" id="liveBox" aria-live="polite"><span class="live-label"><i></i>Transcript so far</span><div class="level" aria-hidden="true"><span id="levelFill"></span></div><p id="liveText"></p></div>
 
-  <div class="title-block">
-    <input class="field" id="meetingTitle" maxlength="120" autocomplete="off" enterkeyhint="done" aria-label="Meeting title" placeholder="Meeting title (optional)">
-  </div>
-
-
-  <button class="link-btn import-link" id="importButton" type="button">Import a recording from Files</button>
-
   <div class="stats hidden">
     <div class="stat lilac"><b id="statTotal">0</b><span>Recordings</span></div>
     <div class="stat sun"><b id="statUnexported">0</b><span>To export</span></div>
@@ -528,7 +517,6 @@
   </section>
 
 
-  <input id="fileInput" type="file" accept="audio/*,.m4a,.mp3,.wav,.aac,.caf,.mp4" hidden>
   <input id="transcriptInput" type="file" accept=".txt,text/plain" hidden>
   <dialog class="sheet" id="transcriptDialog" aria-labelledby="transcriptHeading">
     <div class="sheet-head">

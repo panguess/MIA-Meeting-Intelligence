@@ -6,6 +6,7 @@
 (() => {
   "use strict";
   const RELEASES = [
+    { number: "0.26.0", name: "One Tap", what: "A simpler Record screen: just tap Start. To use an audio file, open Agent." },
     { number: "0.25.0", name: "Name Tag", what: "Every MIA update now has its own name." },
     { number: "0.24.0", name: "Full Tank", what: "OpenAI credit shows as a bar on the Record screen." },
     { number: "0.23.0", name: "Fuel Light", what: "MIA warns you before OpenAI credit runs out." },
