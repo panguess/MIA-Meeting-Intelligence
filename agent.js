@@ -94,7 +94,8 @@
   const NOTES_BATCH_CHARS = 9000;
 
   const getKey = () => { try { return localStorage.getItem(KEY_NAME) || ""; } catch { return ""; } };
-  const setKey = k => { try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} };
+  // True only if the key can be read back, so a failed save is never reported as "connected".
+  const setKey = k => { try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} return getKey() === k; };
   const getTerms = () => { try { return (localStorage.getItem("mia-terms") || "").trim(); } catch { return ""; } };
   const TRANSCRIBER = { get ready() { return !!getKey(); }, name: "Groq" };
 
@@ -322,7 +323,7 @@
     box.textContent = msg;
     box.classList.add("show");
     clearTimeout(toast.h);
-    toast.h = setTimeout(() => box.classList.remove("show"), 2200);
+    toast.h = setTimeout(() => box.classList.remove("show"), Math.max(2200, String(msg).length * 70));
   }
   async function copyText(text, done) {
     try { await navigator.clipboard.writeText(text); toast(done); }
@@ -585,6 +586,7 @@
   // ---------- engine ----------
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   class KeyError extends Error {}
+  const BLOCKED_MSG = "Groq refused the connection (403). Your key is still saved. Turn off Wi-Fi or VPN, use mobile data, then try again.";
 
   async function groq(path, body, attempt = 0) {
     const key = getKey();
@@ -607,7 +609,9 @@
       if (attempt < 6) { await sleep(5000 * (attempt + 1)); return groq(path, body, attempt + 1); }
       throw new Error("No internet connection. Tap Continue when you're back online.");
     }
-    if (res.status === 401 || res.status === 403) throw new KeyError("Groq didn't accept the key. Check it in Settings.");
+    if (res.status === 401) throw new KeyError("Groq didn't accept the saved key. Paste a new one.");
+    // 403 = Groq refused this network or account, not a wrong key: don't ask for the key again.
+    if (res.status === 403) throw new Error(BLOCKED_MSG);
     if ((res.status === 429 || res.status >= 500) && attempt < 10) {
       const wait = parseFloat(res.headers.get("retry-after")) || 15 * (attempt + 1);
       setWaitNote(res.status === 429 ? "Free limit reached for a moment. Waiting " + Math.ceil(wait) + " s…" : "Groq is busy. Retrying…");
@@ -1339,7 +1343,7 @@
       job.error = e && e.message ? e.message : "Something went wrong.";
       diag("Job failed: " + job.error);
       await saveJob(job);
-      if (e instanceof KeyError) openSetup();
+      if (e instanceof KeyError) openSetup(job.error);
     } finally {
       running = null;
       render();
@@ -1369,9 +1373,9 @@
     setStatusRow("stGroq", !!getKey(), getKey() ? "✓ Connected" : "Not set up", true);
     setStatusRow("stTy", !!getTyphoonKey(), getTyphoonKey() ? "✓ Connected" : "Not connected", false);
   }
-  function openSetup() {
+  function openSetup(msg) {
     $("keyInput").value = "";
-    $("keyMsg").textContent = getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "";
+    $("keyMsg").textContent = typeof msg === "string" ? msg : getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "";
     const d = $("groqDialog");
     if (!d.open) d.showModal();
   }
@@ -1379,15 +1383,25 @@
     const k = $("keyInput").value.trim();
     if (!/^gsk_[A-Za-z0-9]{20,}$/.test(k)) { $("keyMsg").textContent = "That doesn't look like a Groq key. It starts with gsk_."; return; }
     $("keyMsg").textContent = "Checking…";
+    // Only a clear "wrong key" answer (401) stops the save. If Groq can't be
+    // reached, the key is kept so it never has to be pasted again.
+    let problem = "";
+    const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 15000);
     try {
-      const r = await fetch(GROQ + "/models", { headers: { Authorization: "Bearer " + k } });
+      const r = await fetch(GROQ + "/models", { headers: { Authorization: "Bearer " + k }, signal: ctl.signal });
       if (r.status === 401) { $("keyMsg").textContent = "Groq didn't accept this key. Copy it again."; return; }
-    } catch {
-      $("keyMsg").textContent = "Couldn't reach Groq. Check the internet and try again."; return;
+      if (r.status === 403) problem = BLOCKED_MSG;
+    } catch (e) {
+      problem = "Key saved, but Groq can't be reached on this network. Turn off Wi-Fi, use mobile data, then try again.";
+      diag(why(e, "Groq key check"));
+    } finally { clearTimeout(timer); }
+    if (!setKey(k)) {
+      diag("Groq key could not be saved in this browser");
+      $("keyMsg").textContent = "This browser didn't save the key. Turn off Private Browsing, or open MIA from its Home Screen icon."; return;
     }
-    setKey(k);
     $("groqDialog").close();
     renderService(); render();
+    if (problem) { toast(problem); return; }
     toast("Groq connected");
     refreshModels(true);
     const waiting = state.jobs.find(j => j.id === state.openId && !j.minutes);
