@@ -649,11 +649,9 @@
       : !net.ok ? net.msg
       : limit ? limitMsg(net.limitTill)
       : oa.why && oa.rest > Date.now() && getOpenAIKey() && (recordingNow() || running) ? oa.why + ". Using Groq's Whisper for now. Nothing is lost." : "";
-    const credit = !text && !recordingNow() ? creditNotice() : "";
-    $("netText").textContent = text || credit;
-    $("netCredit").classList.toggle("hidden", !credit);
+    $("netText").textContent = text;
     $("netSetup").classList.toggle("hidden", !!getKey());
-    bar.classList.toggle("hidden", !(text || credit));
+    bar.classList.toggle("hidden", !text);
   }
   const limitMsg = till => "Groq's free limit is used up for now. MIA continues by itself at about " + new Date(till).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) + ". Everything so far is saved.";
 
@@ -831,6 +829,7 @@
   // 2026), so MIA counts down from the balance the user typed in. It is an
   // estimate: other use of the same OpenAI account isn't seen here.
   const OA_LEFT = "mia-openai-credit";      // US dollars left, by MIA's count
+  const OA_FULL = "mia-openai-credit-full";  // what a full bar stands for: the balance after the last top-up
   const OA_EMPTY = "mia-openai-empty";      // "1" once OpenAI itself said: no credit
   const OA_LOW_HOURS = 3;
   const OA_REPORT_USD = 0.15;               // upper end of "3-5 THB each"
@@ -844,35 +843,47 @@
   const hoursText = h => h >= 10 ? Math.round(h) + " hours" : h >= 1 ? (Math.floor(h * 2) / 2) + (h < 1.5 ? " hour" : " hours") : Math.floor(h * 60 / 5) * 5 + " minutes";
   function creditUsed(usd) {
     // It answers again after "no credit": topped up, by an amount MIA doesn't know.
-    if (creditEmpty()) { lsSet(OA_EMPTY, null); lsSet(OA_LEFT, null); }
+    if (creditEmpty()) { lsSet(OA_EMPTY, null); lsSet(OA_LEFT, null); lsSet(OA_FULL, null); }
     const v = creditLeft();
     if (v != null) lsSet(OA_LEFT, String(Math.max(0, v - usd)));
     renderCredit();
   }
   function creditGone() {
-    lsSet(OA_EMPTY, "1");
-    if (creditLeft() != null) lsSet(OA_LEFT, "0");
+    lsSet(OA_EMPTY, "1"); lsSet(OA_LEFT, "0");
     renderCredit();
   }
-  // Shown before recording. Never blocks it: Groq takes over when credit ends.
-  function creditNotice() {
-    if (!getOpenAIKey()) return "";
-    if (creditEmpty()) return "OpenAI credit has run out. You can still record: Groq's free Whisper transcribes, less accurately, until you top up.";
-    const h = creditHours();
-    if (h == null || h >= OA_LOW_HOURS) return "";
-    return (h * 60 < 5 ? "OpenAI credit is probably used up (estimate)." : "OpenAI credit is running low: about " + hoursText(h) + " of recording left (estimate).") + " Top up before a long meeting. If it runs out, Groq takes over.";
+  // topUp: the amount was added to the balance, so the bar is full again.
+  function setCredit(usd, topUp) {
+    usd = Math.round(usd * 1e6) / 1e6;
+    lsSet(OA_FULL, String(topUp ? usd : Math.max(5, usd, parseFloat(lsGet(OA_FULL)) || 0)));
+    lsSet(OA_LEFT, String(usd)); lsSet(OA_EMPTY, null);
+    oa.rest = 0; oa.why = "";   // try OpenAI again right away
+    renderCredit();
   }
+  // The bar on the Record screen. Always visible, and open about its limits.
   function renderCredit() {
-    const el = $("oaCreditNote");
-    if (el) {
-      const h = creditHours();
-      el.textContent = creditEmpty() ? "OpenAI says there is no credit left. After topping up, type the new balance here."
-        : h == null ? "Not set. Type the balance shown on OpenAI's Billing page and MIA warns you when under " + OA_LOW_HOURS + " hours are left."
-        : "About $" + creditLeft().toFixed(2) + " left" + (h * 60 < 5 ? "" : " = " + hoursText(h) + " of recording") + ". Estimate from MIA's own use. Type the new balance after each top-up.";
-      const st = $("oaState");
-      st.textContent = !getOpenAIKey() ? "Off" : creditEmpty() ? "No credit" : h == null ? "On · credit not set" : h * 60 < 5 ? "On · credit probably used up" : "On · about " + hoursText(h) + " left";
-      $("stOa").classList.toggle("ok", !!getOpenAIKey() && !creditEmpty());
-      $("oaCreditRow").classList.toggle("hidden", !getOpenAIKey());
+    const bar = $("creditBar");
+    if (bar) {
+      const key = !!getOpenAIKey(), left = creditLeft(), h = creditHours(), gone = creditEmpty();
+      const spent = h != null && h * 60 < 5;
+      const level = !key ? "off" : gone || spent ? "empty" : h == null ? "unset" : h < 1 ? "empty" : h < OA_LOW_HOURS ? "low" : "ok";
+      const full = Math.max(left || 0, parseFloat(lsGet(OA_FULL)) || 5);
+      const pct = !key || left == null || gone || spent ? 0 : Math.max(3, Math.min(100, left / full * 100));
+      bar.dataset.level = level;
+      $("creditFill").style.width = pct + "%";
+      $("creditTrack").classList.toggle("hidden", !key);
+      $("creditTitle").textContent = !key ? "Transcribing with Groq (free)" : gone ? "OpenAI credit used up" : spent ? "OpenAI credit probably used up" : h == null ? "OpenAI credit: not set" : "OpenAI: about " + hoursText(h) + " left";
+      $("creditUsd").textContent = !key ? "" : gone ? "$0" : left == null ? "" : "≈ $" + left.toFixed(2);
+      $("creditSub").textContent = !key ? "Add an OpenAI key for better Thai + English accuracy."
+        : gone ? "Groq's free Whisper transcribes for now, less accurately. Topped up? Tap here."
+        : h == null ? "Tap to type your OpenAI balance once. MIA counts down from there."
+        : (level === "ok" ? "" : "Top up before a long meeting. If it runs out, Groq takes over. ") + "An estimate: OpenAI doesn't let apps read the balance. Topped up? Tap here.";
+      $("oaState").textContent = !key ? "Off" : gone ? "No credit" : h == null ? "On · credit not set" : spent ? "On · credit probably used up" : "On · about " + hoursText(h) + " left";
+      $("stOa").classList.toggle("ok", key && !gone);
+      $("oaCreditOpen").classList.toggle("hidden", !key);
+      $("creditTop").classList.toggle("hidden", left == null);
+      $("creditNow").textContent = left == null ? "Type the balance shown on OpenAI's Billing page. You only need to do this once." : "MIA's estimate now: $" + left.toFixed(2);
+      $("creditExactLabel").textContent = left == null ? "OpenAI balance (US$)" : "Or type the exact balance (US$)";
     }
     renderNet();
   }
@@ -2032,22 +2043,32 @@
     });
     $("oaRemove").addEventListener("click", () => {
       if (!window.confirm("Remove the OpenAI key from this iPhone? Groq's free Whisper will transcribe instead.")) return;
-      lsSet(OPENAI_KEY, null); lsSet(OA_LEFT, null);
+      lsSet(OPENAI_KEY, null); lsSet(OA_LEFT, null); lsSet(OA_FULL, null);
       oaKeyChanged("OpenAI off. Groq's Whisper transcribes.");
       $("oaEdit").classList.add("hidden"); $("oaToggle").setAttribute("aria-expanded", "false");
     });
-    $("oaCreditSave").addEventListener("click", () => {
-      const raw = $("oaCredit").value.replace(/[\s$]|USD/gi, "").replace(/^(\d+),(\d{1,2})$/, "$1.$2");
-      if (!/^\d{1,4}(\.\d+)?$/.test(raw)) return toast("Type the balance in US dollars, e.g. 4.87");
-      lsSet(OA_LEFT, raw); lsSet(OA_EMPTY, null);
-      oa.rest = 0; oa.why = "";   // topped up: try OpenAI again right away
-      $("oaCredit").value = ""; renderCredit();
-      toast("Balance saved.");
-    });
-    $("netCredit").addEventListener("click", () => {
+    const openCredit = () => { $("creditExact").value = ""; renderCredit(); $("creditDialog").showModal(); };
+    $("creditBar").addEventListener("click", () => {
+      if (getOpenAIKey()) return openCredit();
       $("settingsDialog").showModal();
       $("oaEdit").classList.remove("hidden"); $("oaToggle").setAttribute("aria-expanded", "true");
-      $("oaCreditRow").scrollIntoView({ block: "center" });
+    });
+    $("oaCreditOpen").addEventListener("click", openCredit);
+    $("creditClose").addEventListener("click", () => $("creditDialog").close());
+    // Closes after one tap, so a double tap can't add the amount twice.
+    $("creditAdd").addEventListener("click", e => {
+      const b = e.target.closest("[data-usd]");
+      if (!b || !$("creditDialog").open) return;
+      setCredit((creditLeft() || 0) + Number(b.dataset.usd), true);
+      $("creditDialog").close();
+      toast("Added $" + b.dataset.usd + ". Balance now about $" + creditLeft().toFixed(2) + ".");
+    });
+    $("creditSave").addEventListener("click", () => {
+      const raw = $("creditExact").value.replace(/[\s$]|USD/gi, "").replace(/^(\d+),(\d{1,2})$/, "$1.$2");
+      if (!/^\d{1,4}(\.\d+)?$/.test(raw)) return toast("Type the balance in US dollars, e.g. 4.99");
+      setCredit(Number(raw), false);
+      $("creditDialog").close();
+      toast("Balance saved.");
     });
     // Checks, from this browser, whether OpenAI answers: first the key, then
     // a 1-second silent clip (costs well under 1 satang).
