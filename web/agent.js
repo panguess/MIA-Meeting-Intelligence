@@ -247,6 +247,7 @@
   // iOS Safari can refuse to store a Blob that was itself read from another
   // database (it rejects with no error). Retry once with a fresh in-memory copy.
   async function saveJob(job) {
+    if (job.deleted) return;   // deleted while MIA was still working on it: don't bring it back
     try { return await tx("readwrite", s => s.put(job)); }
     catch (e) {
       if (!(job.audio instanceof Blob)) throw e;
@@ -289,10 +290,10 @@
   }
   function statusOf(job) {
     if (job.minutes) return { label: "Minutes ready", tone: "mint", icon: "check" };
-    if (job.transcript) return { label: "Transcript ready", tone: "sky", icon: "text" };
     if (job.status === "working") return { label: (job.step || "Working") + " · " + Math.round(job.progress || 0) + "%", tone: "sun", icon: "pct" };
-    if (job.status === "error") return { label: "Needs attention", tone: "peach", icon: "alert" };
+    if (job.status === "error") return { label: job.transcriptComplete ? "No report yet" : "Needs attention", tone: "peach", icon: "alert" };
     if (job.status === "paused") return { label: "Paused · " + Math.round(job.progress || 0) + "%", tone: "lilac", icon: "pct" };
+    if (job.transcript) return { label: job.status === "queued" ? "Report is next" : "Transcript ready", tone: "sky", icon: "text" };
     return { label: "Waiting to transcribe", tone: "lilac", icon: "wait" };
   }
   function audioDuration(blob) {
@@ -508,10 +509,14 @@
     $("detailPill").textContent = s.label;
     $("detailPill").className = "detail-pill " + s.tone;
     $("detailMeta").textContent = [fmtDate(job.createdAt), fmtDur(job.duration), "Thai + English"].filter(Boolean).join(" · ");
-    $("jobWarn").textContent = (job.warnings || []).map(w => "⚠ " + w).join("\n");
-    $("jobWarn").classList.toggle("hidden", !(job.warnings || []).length);
-
     const done = !!job.transcript && (job.transcriptComplete || job.status === "done");
+    // Say why there is no report, on both tabs: the transcript alone looks finished.
+    const warns = [...(job.warnings || [])];
+    if (done && !job.minutes && job.error && (job.status === "error" || job.status === "paused")) warns.unshift((job.status === "error" ? "The report isn't written yet. Tap Minutes to try again. " : "") + job.error);
+    if (done && job.status === "working" && waitNote && net.ok) warns.unshift(waitNote);
+    $("jobWarn").textContent = warns.map(w => "⚠ " + w).join("\n");
+    $("jobWarn").classList.toggle("hidden", !warns.length);
+
     $("detailWorking").classList.toggle("hidden", done);
     $("detailTabs").classList.toggle("hidden", !done);
     $("detailResult").classList.toggle("hidden", !done);
@@ -572,7 +577,7 @@
       const busy = job.status === "working";
       $("writeMinutes").classList.toggle("hidden", busy);
       $("writeMinutes").textContent = TRANSCRIBER.ready ? (busy ? "Writing…" : "Write minutes now") : "Set up Groq · free";
-      $("minutesEmptyTitle").textContent = busy ? (!net.ok ? net.msg : waitNote || stepLine(job)) : "No minutes yet";
+      $("minutesEmptyTitle").textContent = busy ? (!net.ok ? net.msg : waitNote || stepLine(job)) : job.status === "error" ? "The report couldn't be written" : "No minutes yet";
       $("writeMinutes").classList.toggle("hidden", busy && !job.stuck);
       if (busy && job.stuck) $("writeMinutes").textContent = "Taking long · Retry";
       $("minutesFilled").classList.toggle("hidden", !has);
@@ -659,6 +664,7 @@
   class LimitError extends Error { constructor(till) { super(limitMsg(till)); this.till = till; } }
   class ModelError extends Error {}
   class TooLargeError extends Error {}
+  class BusyError extends Error {}      // Groq has an outage: worth trying again later
   const limits = {};   // model -> time when it can be used again
   const limitedFor = m => Math.max(0, (limits[m] || 0) - Date.now());
   // "Please try again in 7m12.5s", "1h2m3s", "350ms"
@@ -726,7 +732,7 @@
         throw new LimitError(limits[model]);
       }
       if (res.status >= 500) {
-        if (++busy > 6) throw new Error("Groq is having problems right now. Try again in a few minutes.");
+        if (++busy > 6) throw new BusyError("Groq is having problems right now. Try again in a few minutes.");
         setWaitNote("Groq is busy. Retrying…"); await sleep(4000 * busy); setWaitNote("");
         continue;
       }
@@ -813,7 +819,7 @@
     } catch (e) {
       diag("Couldn't decode audio (" + (e && (e.name || e.message)) + "), " + (blob.type || "?") + ", " + blob.size + " bytes; sending it whole");
       if (blob.size > DIRECT_UPLOAD_MAX) throw new Error("This iPhone couldn't open this audio file. Try exporting it as m4a, or split it into shorter files.");
-      return { duration: 0, count: 1, part: () => ({ blob, offset: 0, name: "audio" }) };
+      return { whole: true, duration: 0, count: 1, part: () => ({ blob, offset: 0, name: "audio" }) };
     }
   }
 
@@ -1139,7 +1145,7 @@
       const out = (await think("small", CLASSIFY_PROMPT, sample, 400, "low")).toLowerCase();
       const m = out.match(/\b(meeting|talk|field|story|other)\b/);
       if (m) return m[1];
-    } catch {}
+    } catch (e) { if (e instanceof BusyError) throw e; }   // no point asking for the report either
     return "";
   }
 
@@ -1307,9 +1313,15 @@
     return out;
   }
 
+  // The finished report and its settings, kept until a rewrite has succeeded.
+  function keepBefore(job) {
+    if (job.minutes) job.before = { minutes: job.minutes, outLang: job.outLang, kind: job.kind, detectedKind: job.detectedKind, pasted: job.pasted, brainModel: job.brainModel, warnings: [...(job.warnings || [])] };
+  }
+
   let running = null;
   // Like a chat app: Record -> Stop -> the summary appears by itself.
   function showResult(job) {
+    if (job.deleted) return;
     if (state.openId === job.id) {
       state.tab = "minutes";
       if (document.body.dataset.view === "agent") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1535,6 +1547,7 @@
   // "Taking longer than usual" note with Retry appears.
   let ticker = null;
   function setStep(job, label, from, to, typicalSec) {
+    if (job.deleted) throw new Error("The job was deleted.");   // stops the work, and any paid listening
     job.step = label; job.stepFrom = from; job.stepTo = to; job.stepSec = typicalSec || 20; job.stepAt = Date.now();
     job.progress = Math.max(job.progress || 0, from);
     if (job.background) return;
@@ -1653,7 +1666,11 @@
         if (job.parts[i].text == null) {
           setStep(job, tag + (getOpenAIKey() && oa.rest < Date.now() ? "Listening (OpenAI)" : "Listening (Whisper)"), pr(i, 0), pr(i, 0.6), 30);
           const p = split.part(i);
-          await listenPart(job, p, job.parts[i], tag, pr(i, 0.6), pr(i, long ? 0.85 : 1));
+          try { await listenPart(job, p, job.parts[i], tag, pr(i, 0.6), pr(i, long ? 0.85 : 1)); }
+          catch (e) {
+            if (split.whole && /valid media|could not process|decode|unsupported|corrupt|invalid file/i.test(e && e.message || "")) throw new Error("This file isn't audio that MIA can read. Choose an m4a, mp3 or wav file.");
+            throw e;
+          }
           stepsDone++;
           job.heard = stamp(Math.min(job.duration || Infinity, (i + 1) * PART_SECONDS));
           const lines = job.parts[i].text.split("\n");
@@ -1686,6 +1703,17 @@
     } catch (e) {
       job.status = "error"; job.stage = "";
       job.error = e && e.message ? e.message : "Something went wrong.";
+      if (job.before && !job.deleted) {
+        // A finished report was being rewritten: put it back instead of losing it.
+        Object.assign(job, job.before, { before: null, status: "done", progress: 100, error: "" });
+        warnJob(job, "Couldn't rewrite the report, so the earlier one is kept. (" + (e && e.message || "error") + ")");
+        toast("Couldn't rewrite the report. The earlier one is kept.");
+      } else if (e instanceof BusyError && (job.autoRuns || 0) < 3) {
+        job.status = "paused";
+        job.error = "Groq is having problems right now. Everything is saved, and MIA tries again by itself in about 3 minutes.";
+        const again = () => running ? setTimeout(again, 30000) : autoContinue();
+        setTimeout(again, 180000);
+      }
       diag("Job failed: " + job.error);
       await saveJob(job);
       if (e instanceof KeyError) openSetup(job.error);
@@ -1693,6 +1721,7 @@
       running = null;
       waitNote = "";
       if (job.status === "done") job.autoRuns = 0;
+      if (job.before && job.minutes) { job.before = null; saveJob(job).catch(() => {}); }
       keepAwake(false);
       render(); renderNet();
       // Start the next recording that was waiting its turn.
@@ -1771,6 +1800,7 @@
   // ---------- actions ----------
   async function addFile(file) {
     if (!file) return;
+    if (!file.size) return toast("This file is empty, or the phone hasn't downloaded it yet. Open it once in Files, then choose it again.");
     const name = file.name.replace(/\.[a-z0-9]+$/i, "").slice(0, 80) || "Meeting " + fmtDate(Date.now());
     return addAudio(file, name, {});
   }
@@ -1959,8 +1989,8 @@
   async function removeJob() {
     const job = state.jobs.find(j => j.id === state.openId);
     if (!job || !window.confirm("Delete this job? The audio, transcript and minutes will be removed from MIA.")) return;
-    await deleteJob(job.id);
-    for (const id of job.childIds || []) await deleteJob(id);
+    const gone = state.jobs.filter(j => j.id === job.id || j.parentId === job.id);
+    for (const j of gone) { j.deleted = true; await deleteJob(j.id); if (j.preId) dropPieces(j.preId); }
     state.jobs = state.jobs.filter(j => j.id !== job.id && j.parentId !== job.id);
     state.openId = null;
     render();
@@ -2011,6 +2041,7 @@
       if (!b || !job || job.status === "working") return;
       const cur = job.outLang || (job.lang === "en" ? "en" : "th");
       if (cur === b.dataset.out) return;
+      keepBefore(job);
       job.outLang = b.dataset.out;
       job.minutes = "";
       await saveJob(job);
@@ -2024,6 +2055,7 @@
       const job = state.jobs.find(j => j.id === state.openId);
       if (!b || !job || job.status === "working") return;
       if ((job.detectedKind || job.kind) === b.dataset.kind) return;
+      keepBefore(job);
       job.kind = b.dataset.kind; job.detectedKind = b.dataset.kind;
       job.minutes = "";
       await saveJob(job);

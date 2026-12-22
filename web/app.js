@@ -516,6 +516,11 @@
   }
 
   async function startRecording(resume = null, gapNote = "") {
+    // One recording at a time: a second tap while the microphone is still opening
+    // would start a second recorder and mix both into one broken file. If the
+    // microphone hasn't answered for 15 s, a new tap may try again.
+    if (state.recorder || Date.now() - (state.opening || 0) < 15000) return;
+    const opening = state.opening = Date.now();
     if (!gapNote) state.auto = null;
     clearWarning();
     const continuing = resume && typeof resume.part === "number" ? resume : null;
@@ -523,12 +528,14 @@
 
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia || !window.MediaRecorder) {
       showWarning(t("micUnsupported"));
+      state.opening = 0;
       return;
     }
 
     const mimeType = bestMimeType();
     if (!mimeType) {
       showWarning(t("micUnsupported"));
+      state.opening = 0;
       return;
     }
 
@@ -545,6 +552,8 @@
         }
       });
 
+      // A later tap took over while this one was waiting.
+      if (state.opening !== opening) { stream.getTracks().forEach(track => track.stop()); return; }
       state.stream = stream;
       const microphoneTrack = stream.getAudioTracks()[0];
       if (microphoneTrack) {
@@ -598,6 +607,7 @@
 
       const recorder = new MediaRecorder(stream, { mimeType, audioBitsPerSecond: 128000 });
       state.recorder = recorder;
+      state.opening = 0;
 
       recorder.addEventListener("dataavailable", event => {
         if (!event.data || event.data.size === 0 || !state.recordingId) return;
@@ -672,16 +682,16 @@
           live: liveText
         };
 
+        // Hand the recording to the Agent so the transcript and minutes start by
+        // themselves. If iOS stopped it (call, lock), the user can still Resume;
+        // the Agent then gets this first part only when they tap Minutes.
+        const handOff = (stay = false) => {
+          if (!window.MIAAgent || !window.MIAAgent.addAudio) { showWarning("Agent isn't loaded. Close MIA and open it again, then tap Minutes."); return; }
+          Promise.resolve(window.MIAAgent.addAudio(blob, title, { recordId: recordingId, duration: recordedSeconds, marks, stay, live: liveText, series: sessionRows && sessionRows.series, gapSec: sessionRows && sessionRows.gapSec, pre: preCount ? recordingId : null, preCount }))
+            .catch(error => showWarning("The recording is saved, but the report didn't start (" + (error?.message || error?.name || "storage error") + "). Open Agent and tap the recording to try again."));
+        };
         try {
           await saveRecording(record);
-          // Hand the recording to the Agent so the transcript and minutes start by
-          // themselves. If iOS stopped it (call, lock), the user can still Resume;
-          // the Agent then gets this first part only when they tap Minutes.
-          const handOff = (stay = false) => {
-            if (!window.MIAAgent || !window.MIAAgent.addAudio) { showWarning("Agent isn't loaded. Close MIA and open it again, then tap Minutes."); return; }
-            Promise.resolve(window.MIAAgent.addAudio(blob, title, { recordId: recordingId, duration: recordedSeconds, marks, stay, live: liveText, series: sessionRows && sessionRows.series, gapSec: sessionRows && sessionRows.gapSec, pre: preCount ? recordingId : null, preCount }))
-              .catch(error => showWarning("The recording is saved, but the report didn't start (" + (error?.message || error?.name || "storage error") + "). Open Agent and tap the recording to try again."));
-          };
           if (!stoppedByUser) {
             setStatus(t("stoppedUnexpectedly"), false);
             offerResume({ ...nextPart(sessionRows || { baseTitle: "", part: 1 }), series: (sessionRows && sessionRows.series) || recordingId, since: endedAt }, "resumeHint");
@@ -698,8 +708,13 @@
           }
           deleteSessionData(recordingId).catch(error => diagApp("Clean-up after Stop failed: " + (error?.message || error)));
         } catch (error) {
+          // Storage is full: the audio can't be kept as one recording, but the text
+          // made so far is, so the report is still written. The parts saved during
+          // the meeting stay, and are recovered the next time MIA opens.
           setStatus(t("ready"), false);
-          showWarning(t("storageFailed") + " " + (error?.message || ""));
+          handOff(!stoppedByUser);
+          showWarning(t("storageFailed") + " MIA still writes the report. Free some space, then open MIA again to recover the audio.");
+          diagApp("Couldn't save the recording: " + (error?.name || "") + " " + (error?.message || ""));
         }
       });
 
@@ -713,6 +728,8 @@
       checkSpace();
       await acquireWakeLock();
     } catch (error) {
+      if (state.opening && state.opening !== opening) return;
+      state.opening = 0;
       stopTracks();
       releaseWakeLock();
       state.recorder = null;

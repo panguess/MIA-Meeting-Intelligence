@@ -6,6 +6,7 @@
 (() => {
   "use strict";
   const RELEASES = [
+    { number: "0.27.0", name: "Safety Net", what: "Tested like a real user: a double tap, a deleted job or a Groq outage no longer cause trouble, and a finished report is never lost." },
     { number: "0.26.0", name: "One Tap", what: "A simpler Record screen: just tap Start. To use an audio file, open Agent." },
     { number: "0.25.0", name: "Name Tag", what: "Every MIA update now has its own name." },
     { number: "0.24.0", name: "Full Tank", what: "OpenAI credit shows as a bar on the Record screen." },
