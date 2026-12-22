@@ -188,7 +188,7 @@ export const SCENARIOS = {
     story: "OpenAI doesn't accept audio from a web app",
     async play(p) {
       p.is.openaiNoCors = true;
-      await p.start(); await p.speak(20); await p.stop(); await p.report(90);
+      await p.start(); await p.speak(6); await p.stop(); await p.report(90);
       const [j] = await p.jobs(); p.checkWords(j.transcript, 20);
       p.check(has(await p.text("#jobWarn"), /Groq's Whisper/), "The report says Groq listened instead");
       p.is.openaiNoCors = false;
@@ -375,6 +375,19 @@ export const SCENARIOS = {
       await p.start(); await p.speak(9); p.is.groqStatus = 503; await p.stop(); await sleep(120000);
       p.check(has(await p.text("#jobWarn"), /tries again by itself/), "MIA says it will try again", await p.text("#jobWarn")); await p.shot("outage");
       p.is.groqStatus = 0; await p.report(240); p.check(true, "The report arrives without a tap");
+    }
+  },
+  "long-talk": {
+    story: "Stop after a long meeting: the last minutes and the report mustn't queue behind each other",
+    async play(p) {
+      p.is.dense = 13;       // each 8-second piece holds about as much text as 2 minutes of talk
+      await p.start(); await p.speak(34); await p.tap("#pauseButton"); await sleep(62000); await p.tap("#pauseButton");
+      await p.speak(6); await p.stop();
+      const wait = await p.report(200), [j] = await p.jobs();
+      p.check(wait < 25, "Report is ready soon after Stop", wait.toFixed(0) + " s");
+      p.check(new Set(words(j.transcript)).size >= 37 && new Set(covered(j.minutes)).size >= 37, "The report is based on everything", new Set(covered(j.minutes)).size + " s");
+      p.notes.push("      Groq after Stop: " + p.services.log.filter(l => l.at > p.stoppedAt - 60000 && /chat/.test(l.url)).map(l => ((l.at - p.stoppedAt) / 1000).toFixed(0) + "s " + l.code + " " + (l.model || "") + " " + (l.tokens || "")).join(", "));
+      p.notes.push("      waited " + wait.toFixed(0) + " s; " + j.transcript.length + " characters; written by " + j.brainModel);
     }
   },
   update: {

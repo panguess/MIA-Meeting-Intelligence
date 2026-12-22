@@ -788,7 +788,7 @@
     };
     r.onstop = () => {
       const blob = new Blob(parts, { type: r.mimeType || seg.mime });
-      if (blob.size && window.MIAAgent && window.MIAAgent.preSegment) window.MIAAgent.preSegment(rid, idx, blob, offset);
+      if (blob.size && window.MIAAgent && window.MIAAgent.preSegment) window.MIAAgent.preSegment(rid, idx, blob, offset, false, !!seg.done);
       else seg.idx = -1;   // a missing piece: the Agent re-listens to the whole recording instead
       seg.delivered++;
       if (seg.done && seg.delivered >= seg.idx) seg.done();

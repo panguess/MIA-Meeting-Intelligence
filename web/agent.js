@@ -1043,12 +1043,15 @@
   //   polish: fixes the transcript. Optional: gives up (keeps the raw text)
   //           rather than wait, and leaves daily budget for the report.
   //   small:  quick decisions, on the second model first.
+  //   notesLast: notes taken after Stop, on the second model first. On the best
+  //           model they would use up its free minute, and the report would
+  //           have to wait for the next one.
   const POLISH_TOKENS = 120000, POLISH_REQUESTS = 50;
   async function think(use, system, user, maxTokens, effort, used) {
     let empty = 0;
     for (;;) {
       const main = useModel("groqLlm"), alt = useModel("groqAlt");
-      let list = use === "report" ? [reportModel(), main, alt, "openai/gpt-oss-20b"] : use === "small" || use === "polishLast" ? [alt, main] : [main, alt];
+      let list = use === "report" ? [reportModel(), main, alt, "openai/gpt-oss-20b"] : use === "small" || use === "polishLast" || use === "notesLast" ? [alt, main] : [main, alt];
       if (use === "polish" || use === "polishLast") { const x = usage().m[main]; if (x && (x.t > POLISH_TOKENS || x.r > POLISH_REQUESTS)) list = [alt]; }
       list = [...new Set(list)];
       const best = list[0], free = list.find(m => !limitedFor(m));
@@ -1293,19 +1296,19 @@
     if (transcript.length <= ONE_SHOT_CHARS) return takeType(job, await think("report", prompt, "Transcript:\n" + transcript, 3600, "medium", wrote));
     let notes, tail = "";
     // ~6,000-character pieces of transcript → short notes.
-    const noteAll = async text => {
+    const noteAll = async (text, use = "notes") => {
       const pieces = [];
       let cur = "";
       for (const l of text.split("\n")) { if (cur && (cur + l).length > 6000) { pieces.push(cur); cur = ""; } cur += l + "\n"; }
       if (cur.trim()) pieces.push(cur);
       const out = [];
-      for (const p of pieces) out.push(await think("notes", PART_PROMPT, "One part of the transcript:\n" + p, 800, "low"));
+      for (const p of pieces) out.push(await think(use, PART_PROMPT, "One part of the transcript:\n" + p, 800, "low"));
       return out;
     };
     if (job.preNotes && job.preNotes.length) {
       // Notes were already taken while recording; only the end is left.
       notes = [...job.preNotes]; tail = job.preTail || "";
-      if (tail.length > 3500) { notes.push(...await noteAll(tail)); tail = ""; }
+      if (tail.length > 3500) { notes.push(...await noteAll(tail, "notesLast")); tail = ""; }
     } else if ((job.parts || []).some(p => p && p.notes)) notes = job.parts.map(p => p.notes || "").filter(Boolean);
     else notes = await noteAll(transcript);
     for (let round = 0, target = NOTES_BATCH_CHARS; ; round++) {
@@ -1317,7 +1320,7 @@
       } catch (e) {
         if (!(e instanceof TooLargeError) || round >= 6) throw e;
         target = Math.round(target * 0.7);
-        if (tail) { notes.push(...await noteAll(tail)); tail = ""; }
+        if (tail) { notes.push(...await noteAll(tail, "notesLast")); tail = ""; }
         else if (notes.length === 1) notes = [await think("notes", PART_PROMPT, "Shorten these notes. Keep every decision, action, risk, number and (mm:ss) time:\n\n" + notes[0], 800, "low")];
       }
     }
@@ -1508,17 +1511,18 @@
         await runSeg(P, i);
         if (window.MIAPreview) window.MIAPreview(P.rid, preText(P.rid));
         if (P.onStep) P.onStep();
-        if (!P.final) await takeNotes(P);
+        if (!P.final && !P.stopped) await takeNotes(P);
       }
     })().finally(() => { P.pumping = null; });
     return P.pumping;
   }
   // partial = the piece still being recorded, saved now and then in case MIA closes.
-  async function preSegment(rid, idx, blob, offset, partial) {
+  async function preSegment(rid, idx, blob, offset, partial, last) {
     if (!rid) return;
     let S = null;
     if (!partial) {
       const P = pre[rid] = pre[rid] || newP(rid);
+      if (last) P.stopped = true;   // Stop was tapped: the rest of the notes come with the report
       if (idx === 0) saveMeta(P);
       S = P.segs[idx] = { offset, text: null, tries: 0, blob };
       pump(P).catch(e => diag(why(e, "Background transcription")));

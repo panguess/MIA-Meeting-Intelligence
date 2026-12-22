@@ -99,26 +99,29 @@ export function fakeServices({ limits = true } = {}) {
     groqDown: false, openaiDown: false,   // that service can't be reached
     groqStatus: 0,           // e.g. 500, 403
     openaiStatus: 0, openaiNoCredit: false, openaiNoCors: false,
-    groqKeyBad: false, kind: "meeting", report: null, delay: 150, reportDelay: 1200
+    groqKeyBad: false, kind: "meeting", dense: 0 /* extra text per second, so minutes of talk pass quickly */, report: null, delay: 150, reportDelay: 1200
   };
   const log = [], used = {};
-  const inWindow = (m, ms, f) => (used[m] || []).filter(u => u.at > Date.now() - ms).reduce((a, u) => a + f(u), 0);
+  // Like Groq: says exactly how long until there is room again.
   function limited(model, tokens, sec) {
     if (!limits) return "";
-    const day = 86400000, one = () => 1;
-    if (inWindow(model, day, one) >= LIMITS.rpd) return "Rate limit reached for model in requests per day (RPD). Please try again in 14m24s.";
-    if (inWindow(model, 60000, one) >= LIMITS.rpm) return "Rate limit reached for model in requests per minute (RPM). Please try again in 6s.";
-    if (sec && inWindow(model, 3600000, u => u.sec) + sec > LIMITS.ash) return "Rate limit reached in seconds of audio per hour (ASH). Please try again in 5m0s.";
-    if (sec && inWindow(model, day, u => u.sec) + sec > LIMITS.asd) return "Rate limit reached in seconds of audio per day (ASD). Please try again in 1h0m0s.";
-    if (tokens && inWindow(model, 60000, u => u.tokens) + tokens > LIMITS.tpm) return "Rate limit reached in tokens per minute (TPM). Please try again in 20s.";
-    if (tokens && inWindow(model, day, u => u.tokens) + tokens > LIMITS.tpd) return "Rate limit reached in tokens per day (TPD). Please try again in 30m0s.";
-    return "";
+    const day = 86400000, one = () => 1, now = Date.now();
+    const over = (ms, max, need, f, what) => {
+      const u = (used[model] || []).filter(x => x.at > now - ms);
+      let sum = u.reduce((a, x) => a + f(x), 0) + need;
+      if (sum <= max) return "";
+      let till = now; for (const x of u) { if (sum <= max) break; sum -= f(x); till = x.at + ms; }
+      return "Rate limit reached for model in " + what + ". Please try again in " + ((till - now) / 1000 + 0.1).toFixed(2) + "s.";
+    };
+    return over(day, LIMITS.rpd, 1, one, "requests per day (RPD)") || over(60000, LIMITS.rpm, 1, one, "requests per minute (RPM)")
+      || (sec && (over(3600000, LIMITS.ash, sec, u => u.sec, "seconds of audio per hour (ASH)") || over(day, LIMITS.asd, sec, u => u.sec, "seconds of audio per day (ASD)")))
+      || (tokens && (over(60000, LIMITS.tpm, tokens, u => u.tokens, "tokens per minute (TPM)") || over(day, LIMITS.tpd, tokens, u => u.tokens, "tokens per day (TPD)"))) || "";
   }
   function brain(system, user) {
     if (/^You fix a speech-to-text/.test(system)) return user;
     if (/^Classify/.test(system)) return is.kind;
     const seen = rangeText([...words(user), ...covered(user)]);
-    if (/^You take notes/.test(system)) return "- [Budget] DECISION: approve the plan (00:05) " + seen + "\n- [Audit] ACTION: Somchai sends the KRI list by Friday (00:08)\n" + Array.from({ length: 9 }, (_, i) => "- [หัวข้อ " + i + "] รายละเอียดที่คุยกันเรื่องความเสี่ยงและงบประมาณของโครงการ (00:0" + i + ")").join("\n");
+    if (/^You take notes/.test(system)) return "- [Budget] DECISION: approve the plan (00:05) " + seen + "\n- [Audit] ACTION: Somchai sends the KRI list by Friday (00:08)\n" + Array.from({ length: 9 + is.dense * 2 }, (_, i) => "- [หัวข้อ " + i + "] รายละเอียดที่คุยกันเรื่องความเสี่ยงและงบประมาณของโครงการ (00:0" + i + ")").join("\n");
     if (is.report) return is.report;
     const en = /Write in English/.test(system);
     return ["## Overview", (en ? "A risk committee meeting." : "การประชุมคณะกรรมการบริหารความเสี่ยง") + " " + seen, "## Key points", "### Budget", "- " + (en ? "Budget is 12 million baht" : "งบประมาณ 12 ล้านบาท") + " (00:03)",
@@ -148,7 +151,7 @@ export function fakeServices({ limits = true } = {}) {
       const hits = decodeTones(x);
       log.push({ at: Date.now(), host, url, code: 200, model, sec: x.length / RATE });
       await new Promise(r => setTimeout(r, is.delay));
-      if (!groq) return send(200, { text: hits.map(h => word(h.k)).join(" ") });
+      if (!groq) return send(200, { text: hits.map(h => word(h.k) + "รายละเอียดที่คุยกัน".repeat(is.dense)).join(" ") });
       const segs = [];
       for (const h of hits) { const s = segs[segs.length - 1]; if (s && s.n < 6) { s.text += " " + word(h.k); s.n++; } else segs.push({ start: h.at, text: word(h.k), n: 1, no_speech_prob: 0.01, avg_logprob: -0.2 }); }
       return send(200, { text: segs.map(s => s.text).join(" "), segments: segs });
