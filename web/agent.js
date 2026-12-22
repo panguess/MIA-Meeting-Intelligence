@@ -437,6 +437,20 @@
     return out.join("");
   }
 
+  // Numbers, names and times in the report that the transcript doesn't have,
+  // listed openly above the report so the user knows what to check.
+  const checked = { minutes: null, transcript: null, found: [] };
+  function reportCheck(job) {
+    if (checked.minutes !== job.minutes || checked.transcript !== job.transcript) Object.assign(checked, { minutes: job.minutes, transcript: job.transcript, found: window.MIAAccuracy.checkReport(job.minutes, job.transcript) });
+    return checked.found;
+  }
+  function checkNote(job) {
+    const found = reportCheck(job);
+    if (!found.length) return "";
+    return '<p class="check-note"><b>Please check ' + (found.length === 1 ? "1 detail" : found.length + " details") + ".</b> Not found in the transcript: " +
+      found.slice(0, 12).map(x => '<span class="verify">' + esc(x.text) + "</span>").join(" ") + (found.length > 12 ? " and " + (found.length - 12) + " more" : "") + "</p>";
+  }
+
   function minutesStats(md) {
     const section = name => {
       const m = String(md).split(/\n(?=#{1,4}\s)/).find(s => new RegExp("^#{1,4}\\s*" + name, "i").test(s.trim()));
@@ -586,7 +600,7 @@
         $("statDecisions").textContent = st.decisions;
         $("statActions").textContent = st.actions;
         $("statRisks").textContent = st.risks;
-        $("minutesBody").innerHTML = renderMinutes(job.minutes);
+        $("minutesBody").innerHTML = checkNote(job) + renderMinutes(job.minutes);
         const kind = job.detectedKind || (job.kind && job.kind !== "auto" ? job.kind : "meeting");
         for (const x of $("jobKind").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.kind === kind));
         $("kindNote").textContent = (job.kind && job.kind !== "auto" ? "Set by you" : "Auto-detected") + (job.engine ? " · Heard by " + earsName(job.engine) : "");
@@ -801,19 +815,22 @@
   async function splitAudio(blob) {
     try {
       const audio = await decode16k(blob);
-      const rate = audio.sampleRate, size = PART_SECONDS * rate;
+      const rate = audio.sampleRate;
       const chans = [...Array(audio.numberOfChannels)].map((_, c) => audio.getChannelData(c));
+      // Parts end in a pause, not in the middle of a word.
+      const cuts = window.MIAAccuracy.quietCuts(chans[0], rate, PART_SECONDS);
       return {
         duration: audio.duration,
-        count: Math.max(1, Math.ceil(audio.length / size)),
+        count: cuts.length - 1,
         part(i) {
-          const start = i * size, end = Math.min(audio.length, start + size);
+          const start = cuts[i], end = cuts[i + 1];
           const mono = new Float32Array(end - start);
           for (const ch of chans) for (let j = 0; j < mono.length; j++) mono[j] += ch[start + j] / chans.length;
           // Quiet recordings: lift the level so the ears hear soft speech better.
           let peak = 0; for (let j = 0; j < mono.length; j++) { const a = Math.abs(mono[j]); if (a > peak) peak = a; }
-          if (peak > 0.001 && peak < 0.5) { const g = Math.min(10, 0.9 / peak); for (let j = 0; j < mono.length; j++) mono[j] *= g; }
-          return { blob: wav(mono, rate), offset: i * PART_SECONDS, samples: mono, rate };
+          let gain = 1;
+          if (peak > 0.001 && peak < 0.5) { gain = Math.min(10, 0.9 / peak); for (let j = 0; j < mono.length; j++) mono[j] *= gain; }
+          return { blob: wav(mono, rate), offset: start / rate, samples: mono, rate, gain, end: end / rate };
         }
       };
     } catch (e) {
@@ -894,6 +911,9 @@
     renderNet();
   }
   const isNoCredit = (status, err) => status === 402 || (status === 429 || status === 403 || status === 400) && /insufficient_quota|exceeded your current quota|billing|credit/i.test([err && err.message, err && err.code, err && err.type].join(" "));
+  const OA_PROMPT = "A business meeting in Thai. English business terms are kept in English, e.g. risk, KPI, audit, compliance, deadline.";
+  // On unclear audio a transcriber can repeat its instructions: that isn't speech.
+  const notEcho = text => { const t = text.trim(); return t.length > 20 && OA_PROMPT.includes(t) ? "" : t; };
   // seconds: length of the audio, for the credit estimate.
   async function openaiFile(blob, seconds, attempt = 0) {
     const form = new FormData();
@@ -904,7 +924,7 @@
     // gpt-transcribe takes several languages and a list of terms; older models take one language.
     if (/^gpt-transcribe/i.test(model)) {
       form.append("languages[]", "th"); form.append("languages[]", "en");
-      form.append("prompt", "A business meeting in Thai. English business terms are kept in English, e.g. risk, KPI, audit, compliance, deadline.");
+      form.append("prompt", OA_PROMPT);
       for (const k of terms.split(/[,\n]+/).map(x => x.replace(/[<>]/g, "").trim()).filter(Boolean).slice(0, 40)) form.append("keywords[]", k);
     } else {
       form.append("language", "th");
@@ -932,22 +952,27 @@
     if (res.status === 401) throw new Error("OpenAI didn't accept the key");
     if (!res.ok) throw new Error(msg || "OpenAI " + res.status);
     creditUsed((seconds || 0) / 60 * oaPerMinute(model));
-    return (data.text || "").trim();
+    return notEcho(data.text || "");
   }
-  // 30-second pieces, 4 at a time: fine time stamps and fast on long meetings.
+  // Pieces of at most 30 seconds, 4 at a time: fine time stamps and fast on long
+  // meetings. OpenAI's guide: splitting in the middle of a sentence loses
+  // context and accuracy, so each piece ends in a pause. Silent pieces are not
+  // sent: nothing to hear, and transcribers invent words for them.
   async function openaiPart(p, seconds) {
     // Not decodable on this iPhone: OpenAI reads the original m4a itself.
     if (!p.samples) { const text = await openaiFile(p.blob, seconds); return text ? "[" + stamp(p.offset) + "] " + text : ""; }
-    const step = 30 * p.rate, jobs = [];
-    for (let s = 0, k = 0; s < p.samples.length; s += step, k++) jobs.push({ k, s });
+    const { quietCuts, isSilent } = window.MIAAccuracy;
+    const cuts = quietCuts(p.samples, p.rate, 30), jobs = [];
+    for (let k = 0; k < cuts.length - 1; k++) jobs.push({ k, s: cuts[k], e: cuts[k + 1] });
     const out = new Array(jobs.length);
     let next = 0;
     const worker = async () => {
       while (next < jobs.length) {
         const j = jobs[next++];
-        const cut = p.samples.subarray(j.s, Math.min(p.samples.length, j.s + step));
+        const cut = p.samples.subarray(j.s, j.e);
+        if (isSilent(cut, p.rate, p.gain)) { out[j.k] = ""; continue; }
         const text = await openaiFile(wav(cut, p.rate), cut.length / p.rate);
-        out[j.k] = text ? "[" + stamp(p.offset + j.k * 30) + "] " + text : "";
+        out[j.k] = text ? "[" + stamp(p.offset + j.s / p.rate) + "] " + text : "";
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
@@ -1672,7 +1697,7 @@
             throw e;
           }
           stepsDone++;
-          job.heard = stamp(Math.min(job.duration || Infinity, (i + 1) * PART_SECONDS));
+          job.heard = stamp(Math.min(job.duration || Infinity, p.end || (i + 1) * PART_SECONDS));
           const lines = job.parts[i].text.split("\n");
           job.preview = lines[lines.length - 1] || job.preview;
         }
