@@ -312,7 +312,7 @@
   function diag(msg) {
     try {
       const log = JSON.parse(localStorage.getItem("mia-diag") || "[]");
-      const ver = (document.querySelector(".ver") || {}).textContent || "";
+      const ver = ((document.querySelector(".ver") || {}).textContent || "MIA") + (window.MIARelease ? " v" + window.MIARelease.number : "");
       log.push(new Date().toLocaleString() + " · " + ver + " · " + msg);
       localStorage.setItem("mia-diag", JSON.stringify(log.slice(-60)));
     } catch {}

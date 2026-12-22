@@ -400,7 +400,13 @@
     .opt-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
     .opt-row .pill-toggle button{min-width:0;min-height:36px;padding:0 12px;font-size:13px}
     .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
-    .top .ver{font-size:12px;font-weight:800;margin-top:0}
+    .top .ver{display:block;font:inherit;font-size:12px;font-weight:800;margin:-6px -10px -10px;padding:6px 10px 10px;border:0;background:none;color:var(--muted);text-align:left;cursor:pointer}
+    .release-now{margin:0 0 18px;font-size:16px;font-weight:800}
+    .release-past{list-style:none;margin:0;padding:0;border:var(--line);border-radius:22px;background:#fff}
+    .release-past li{padding:10px 14px;border-top:var(--line)}
+    .release-past li:first-child{border-top:0}
+    .release-past strong,.release-past span{display:block}
+    .release-past span{font-size:13px;color:var(--muted)}
     .ty-row{display:flex;gap:8px;margin:0 0 8px;padding:10px;border:var(--line);border-radius:0 0 22px 22px;background:var(--cream)}
     .ty-row input{flex:1;min-width:0;font:inherit;font-size:16px;font-weight:700;border:0;background:transparent;color:var(--ink)}
     .ty-row button{border:var(--line);border-radius:999px;background:var(--ink);color:#fff;font-weight:800;padding:8px 16px}
@@ -466,7 +472,7 @@
  <div class="view-record">
   <header class="top">
     <div class="avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Record</h1><p class="ver">MIA v0.24.0</p></div>
+    <div class="top-text"><h1>Record</h1><button class="ver" type="button" aria-haspopup="dialog">MIA</button></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
   </header>
 
@@ -547,7 +553,7 @@
   <div id="agentHome">
    <header class="top">
     <div class="avatar agent-avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Agent</h1><p class="ver">MIA v0.24.0</p></div>
+    <div class="top-text"><h1>Agent</h1><button class="ver" type="button" aria-haspopup="dialog">MIA</button></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
    </header>
 
@@ -686,6 +692,14 @@
     <p class="row-note">OpenAI doesn't let apps read the balance, so MIA counts the minutes it sends. Other use of the same account isn't included. <a href="https://platform.openai.com/account/billing" target="_blank" rel="noopener">Open OpenAI Billing</a> to top up or check the real balance.</p>
    </div>
   </dialog>
+  <dialog class="sheet" id="releaseDialog" aria-labelledby="releaseHeading">
+   <div class="sheet-head"><h2 id="releaseHeading">MIA</h2><button class="sheet-close" id="releaseClose" type="button">Done</button></div>
+   <div class="sheet-body">
+    <p class="release-now" id="releaseNow"></p>
+    <h3 class="set-h">Before this</h3>
+    <ul class="release-past" id="releasePast"></ul>
+   </div>
+  </dialog>
   <dialog class="sheet" id="settingsDialog" aria-labelledby="settingsTitle">
    <div class="sheet-head"><h2 id="settingsTitle">Settings</h2><button class="sheet-close" id="settingsClose" type="button">Done</button></div>
    <div class="sheet-body">
@@ -772,7 +786,7 @@
   <div class="foot">
     <p data-i18n="privacy">Recordings are saved on this iPhone. The audio is sent to OpenAI (if you added a key) or Groq to make the transcript, and the text to Groq to write the minutes. MIA never deletes recordings on its own.</p>
     <p data-i18n="installHint">Tip: in Safari, tap Share → Add to Home Screen to open MIA like an app.</p>
-    <p>MIA prototype · v0.24.0</p>
+    <p id="releaseNumber"></p>
   </div>
    </div>
   </dialog>
@@ -803,6 +817,7 @@
 </dialog>
 <div class="toast" id="agentToast" role="status" aria-live="polite"></div>
 
+<script src="./release.js" defer></script>
 <script src="./app.js" defer></script>
 <script src="./agent.js" defer></script>
 <script src="./backup.js" defer></script>
