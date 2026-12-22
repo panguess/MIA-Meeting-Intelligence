@@ -24,10 +24,11 @@
 
   // ---------- Groq (free tier) ----------
   // Speech-to-text: whisper-large-v3. Minutes: openai/gpt-oss-120b.
-  // Free tier limits (Nov 2026): 25 MB per audio file, 7,200 audio seconds per
-  // hour, 8K tokens per minute for the text model. So audio is cut into
-  // 5-minute WAV parts (16 kHz mono, about 9.6 MB each) and the minutes are
-  // written in small steps: short notes per part, then one final pass.
+  // Free limits (checked 22 Dec 2026, cut that month), PER MODEL: 10 requests a
+  // minute, 100 requests a day; Whisper 1,800 audio seconds an hour and 7,200 a
+  // day; text models 8K tokens a minute and 200K a day. So a 1-hour meeting
+  // needs a second Whisper and a second text model as overflow, and the main
+  // text model keeps part of its daily budget for the report itself.
   // The API key is kept only in this browser (localStorage).
   const GROQ = "https://api.groq.com/openai/v1";
   // ---------- Models: keep up with new free models automatically ----------
@@ -38,7 +39,9 @@
   const MODEL_PREFS = {
     groqStt: { def: "whisper-large-v3", rules: [/^whisper-large-v\d+$/i, /^whisper-large/i] },
     groqLlm: { def: "openai/gpt-oss-120b", rules: [/^openai\/gpt-oss.*-120b$/i, /^openai\/gpt-oss/i] },
-    typhoon: { def: "typhoon-asr-realtime", rules: [/^typhoon.*asr(?!.*realtime)/i, /^typhoon.*asr/i] },
+    // Overflow models: their free limits are counted separately.
+    groqSttAlt: { def: "whisper-large-v3-turbo", rules: [/^whisper-large-v\d+-turbo$/i] },
+    groqAlt: { def: "qwen/qwen3.8-27b", rules: [/^qwen\/qwen[\d.]+-\d+b$/i] },
     // Report brain when the user turns on "OpenAI for reports": newest
     // flagship GPT (never -pro, which is far more expensive).
     openaiLlm: { def: "gpt-5", rules: [/^gpt-\d+(\.\d+)?$/i, /^gpt-\d+(\.\d+)?-chat-latest$/i] },
@@ -70,8 +73,7 @@
   async function refreshModels(force) {
     if (!force && models.at && Date.now() - models.at < 24 * 3600 * 1000) return;
     const tasks = [];
-    if (getKey()) tasks.push(listIds(GROQ + "/models", getKey()).then(ids => { if (ids) { models.groqStt = pickModel("groqStt", ids); models.groqLlm = pickModel("groqLlm", ids); models.groqIds = ids; } }));
-    if (getTyphoonKey()) tasks.push(listIds(TYPHOON + "/models", getTyphoonKey()).then(ids => { if (ids && ids.length) models.typhoon = pickModel("typhoon", ids); }));
+    if (getKey()) tasks.push(listIds(GROQ + "/models", getKey()).then(ids => { if (ids) { models.groqStt = pickModel("groqStt", ids); models.groqLlm = pickModel("groqLlm", ids); models.groqSttAlt = pickModel("groqSttAlt", ids); models.groqAlt = pickModel("groqAlt", ids); models.groqIds = ids; } }));
     if (getOpenAIKey()) tasks.push(listIds(OPENAI + "/models", getOpenAIKey()).then(ids => { if (ids && ids.length) { models.openai = pickModel("openai", ids); models.openaiLlm = pickModel("openaiLlm", ids); } }));
     await Promise.all(tasks);
     models.at = Date.now();
@@ -82,7 +84,6 @@
     const el = document.getElementById("modelNote");
     if (!el) return;
     const parts = ["Speech: " + useModel("groqStt"), "Reports: " + reportModel()];
-    if (getTyphoonKey()) parts.push("Typhoon: " + useModel("typhoon"));
     if (getOpenAIKey()) parts.push("OpenAI: " + useModel("openai"));
     if (getOpenAIKey() && brainOn()) parts.push("Reports: " + useModel("openaiLlm"));
     el.textContent = "Models in use (updated automatically): " + parts.join(" · ");
@@ -91,28 +92,44 @@
   const DIRECT_UPLOAD_MAX = 24 * 1024 * 1024;
   const KEY_NAME = "mia-groq-key";
   const ONE_SHOT_CHARS = 7000;   // short meetings: one call, no per-part notes
-  const NOTES_BATCH_CHARS = 9000;
+  const NOTES_BATCH_CHARS = 8000;
 
-  const getKey = () => { try { return localStorage.getItem(KEY_NAME) || ""; } catch { return ""; } };
+  let memKey = "";   // still usable until MIA closes if the browser refuses to save it
+  const savedKey = () => { try { return localStorage.getItem(KEY_NAME) || ""; } catch { return ""; } };
+  const getKey = () => savedKey() || memKey;
   // True only if the key can be read back, so a failed save is never reported as "connected".
-  const setKey = k => { try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} return getKey() === k; };
+  const setKey = k => { memKey = k; try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} keyCopy("readwrite", k); return savedKey() === k; };
+  // A second copy of the key in IndexedDB (where the recordings are), still only
+  // on this iPhone: if iOS drops localStorage, the key is put back at launch.
+  function keyCopy(mode, k) {
+    return new Promise(ok => {
+      try {
+        const req = indexedDB.open("mia-key", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("key");
+        req.onerror = () => ok("");
+        req.onsuccess = () => {
+          const db = req.result, end = v => { db.close(); ok(v); };
+          try {
+            const t = db.transaction("key", mode), st = t.objectStore("key");
+            const q = mode === "readonly" ? st.get("groq") : k ? st.put(k, "groq") : st.delete("groq");
+            t.oncomplete = () => end(mode === "readonly" ? q.result || "" : "");
+            t.onerror = t.onabort = () => end("");
+          } catch { end(""); }
+        };
+      } catch { ok(""); }
+    });
+  }
+  async function restoreKey() {
+    // Typhoon was removed in v0.22.0 (it keeps usage data): forget its key too.
+    try { localStorage.removeItem("mia-typhoon-key"); } catch {}
+
+    if (getKey()) return void keyCopy("readwrite", getKey());
+    const k = await keyCopy("readonly");
+    if (k && !getKey() && setKey(k)) diag("Groq key restored from the second copy");
+  }
   const getTerms = () => { try { return (localStorage.getItem("mia-terms") || "").trim(); } catch { return ""; } };
   const TRANSCRIBER = { get ready() { return !!getKey(); }, name: "Groq" };
 
-  // Two engines heard the same audio. Typhoon (SCB 10X) is trained for Thai
-  // but writes English words in Thai letters and has no fine time stamps;
-  // Whisper keeps English words and time stamps but mishears Thai more.
-  const MERGE_PROMPT = [
-    "You combine two speech-to-text transcripts of the SAME Thai audio (Thai speech mixed with English words).",
-    "Transcript A (Whisper) has [mm:ss] time stamps and keeps English words, but often mishears Thai.",
-    "Transcript B (Typhoon) is more accurate for Thai words, but writes English words in Thai letters; it is split by minute.",
-    "Write transcript A again line by line, keeping every [mm:ss] time stamp, but correct the Thai wording using B,",
-    "and write English terms in English letters (e.g. B's 'ริสก์' -> 'risk'). Write numbers as digits (e.g. 'พระราม สี่' -> 'พระราม 4', 'สาม เดือน' -> '3 เดือน').",
-    "Do not summarise, translate, add or remove content. If the two disagree and you are unsure, prefer B for Thai.",
-    "Fix Thai words with the wrong tone mark or a sound-alike word, using the surrounding meaning (e.g. in a car-repair context 'อู๋' -> 'อู่'; 'ค่ะ/คะ', 'ไม้/ไม่', 'ข้าว/ข่าว'). Don't turn ordinary words into people's names.",
-    "Common Thai sound-alikes to check against the meaning: ตี/ปี (e.g. student year 'ปีสาม'), ดาวน์/ดาว, โอน/โอ้, ล้าน/ลาน. Garbled English is often a known business term (e.g. 'Wealth Management'); fix it only when the meaning makes it obvious.",
-    "Output only the corrected lines."
-  ].join("\n");
   const CLEAN_PROMPT = [
     "You fix a speech-to-text transcript of Thai speech mixed with English words.",
     "Correct words that were clearly misheard, using the context (Thai spelling, English terms, names, numbers).",
@@ -252,7 +269,6 @@
     if (job.audio instanceof Blob && job.audio.size) return job.audio;
     const blob = job.recordId && window.MIARecordAudio ? await window.MIARecordAudio(job.recordId) : null;
     if (!blob || !blob.size) throw new Error("The audio for this meeting isn't on this iPhone any more. Open it in the Record tab and tap Minutes again.");
-    job.audio = blob;
     return blob;
   }
   const hasAudio = job => !!(job.audio || job.recordId);
@@ -510,7 +526,7 @@
       $("workTitle").textContent = working ? (job.step || "Working") + "…"
         : job.status === "error" ? "Something went wrong" : job.status === "paused" ? "Paused" : ready ? "Ready to start" : "One-time setup needed";
       $("workSub").textContent = working
-        ? (waitNote || (job.stuck ? "Taking longer than usual. Check the internet, or tap Retry." : "Elapsed " + clock(Date.now() - (job.workStart || Date.now())) + " · keep MIA open on screen."))
+        ? (!net.ok ? net.msg : waitNote || (job.stuck ? "Taking longer than usual. Check the internet, or tap Retry." : "Elapsed " + clock(Date.now() - (job.workStart || Date.now())) + " · keep MIA open on screen."))
         : job.status === "error" ? (job.error || "Try again.")
         : job.status === "paused" ? "Saved so far. Tap Continue to pick up where it stopped."
         : ready ? "Your audio is saved on this iPhone." : "Connect the free Groq service once, then MIA does the rest.";
@@ -522,7 +538,7 @@
       const step = job.stage === "minutes" ? 4 : (job.parts && job.parts.length) || working ? 2 : 1;
       $("workSteps").innerHTML = [
         ["Audio received", fmtDur(job.duration) || "Saved on this iPhone"],
-        ["Transcribing", "In 5-minute parts, Thai + English"],
+        ["Transcribing", "Thai + English"],
         ["Transcript ready", "Search, copy or share"],
         ["Meeting minutes", "Written automatically"]
       ].map((st, i) => {
@@ -556,7 +572,7 @@
       const busy = job.status === "working";
       $("writeMinutes").classList.toggle("hidden", busy);
       $("writeMinutes").textContent = TRANSCRIBER.ready ? (busy ? "Writing…" : "Write minutes now") : "Set up Groq · free";
-      $("minutesEmptyTitle").textContent = busy ? stepLine(job) : "No minutes yet";
+      $("minutesEmptyTitle").textContent = busy ? (!net.ok ? net.msg : waitNote || stepLine(job)) : "No minutes yet";
       $("writeMinutes").classList.toggle("hidden", busy && !job.stuck);
       if (busy && job.stuck) $("writeMinutes").textContent = "Taking long · Retry";
       $("minutesFilled").classList.toggle("hidden", !has);
@@ -569,6 +585,7 @@
         const kind = job.detectedKind || (job.kind && job.kind !== "auto" ? job.kind : "meeting");
         for (const x of $("jobKind").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.kind === kind));
         $("kindNote").textContent = (job.kind && job.kind !== "auto" ? "Set by you" : "Auto-detected") + (job.engine ? " · Heard by " + earsName(job.engine) : "");
+        $("madeBy").textContent = madeBy(job);
         $("mStats").classList.toggle("hidden", kind !== "meeting");
         $("improveBtn").classList.toggle("hidden", job.source !== "live" || !hasAudio(job));
         $("improveNote").classList.toggle("hidden", job.source !== "live" || !hasAudio(job));
@@ -586,59 +603,151 @@
   // ---------- engine ----------
   const sleep = ms => new Promise(r => setTimeout(r, ms));
   class KeyError extends Error {}
-  const BLOCKED_MSG = "Groq refused the connection (403). Your key is still saved. Turn off Wi-Fi or VPN, use mobile data, then try again.";
+  const NET_MSG = "MIA can't reach Groq right now. Check the internet, or switch network (Wi-Fi ↔ mobile data). Your recording is safe, and MIA continues by itself when it's back.";
+  const BLOCKED_MSG = "Groq refused this network (403). Switch network (Wi-Fi ↔ mobile data) or turn off VPN. Your key and recording are safe, and MIA continues by itself when it's back.";
 
-  async function groq(path, body, attempt = 0) {
-    const key = getKey();
-    if (!key) throw new KeyError("Set up Groq first.");
-    let res;
-    try {
-      // A request that hangs (weak signal, iOS suspending the page) is
-      // abandoned after 3 minutes and retried, so the queue never gets stuck.
-      const ctl = new AbortController();
-      const timer = setTimeout(() => ctl.abort(), 180000);
+  // ---------- Is Groq reachable? ----------
+  // A blocked or lost network never fails a job: everything waits here and goes
+  // on by itself once Groq answers. The user sees one plain notice (#netBar).
+  const net = { ok: true, msg: "", waiters: [], timer: null, fails: 0, limitTill: 0 };
+  function setNet(ok, msg) {
+    const was = net.ok;
+    net.ok = ok; net.msg = ok ? "" : msg || NET_MSG;
+    if (ok) { clearTimeout(net.timer); net.timer = null; net.waiters.splice(0).forEach(f => f()); }
+    else if (!net.timer) net.timer = setTimeout(probe, 10000);
+    if (was !== ok) {
+      diag(ok ? "Groq can be reached again" : "Groq can't be reached (" + (msg === BLOCKED_MSG ? "403" : "network") + ")");
+      if (!ok) net.lost = true;
+      renderDetail();
+    }
+    renderNet();
+  }
+  const recordingNow = () => document.body.classList.contains("is-recording") || document.body.classList.contains("is-paused");
+  // A light request that costs nothing: any answer except 403 means "reachable".
+  async function probe() {
+    clearTimeout(net.timer); net.timer = null;
+    if (!getKey() || net.probing) return;
+    net.probing = true;
+    const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), 8000);
+    let ok = false, msg = NET_MSG;
+    try { const r = await fetch(GROQ + "/models", { headers: { Authorization: "Bearer " + getKey() }, signal: ctl.signal, cache: "no-store" }); ok = r.status !== 403; if (!ok) msg = BLOCKED_MSG; }
+    catch {} finally { clearTimeout(t); net.probing = false; }
+    if (ok) { if (!net.ok) setNet(true); return; }
+    setNet(false, msg);
+  }
+  const reachable = () => net.ok ? Promise.resolve() : new Promise(f => net.waiters.push(f));
+  const recheck = () => { if (!net.ok && document.visibilityState === "visible") probe(); };
+  window.addEventListener("online", recheck);
+  document.addEventListener("visibilitychange", recheck);
+
+  // One notice for both tabs: network first, then the free limit, then a missing key.
+  function renderNet() {
+    const bar = $("netBar");
+    if (!bar) return;
+    const limit = net.limitTill - Date.now() > 20000;
+    const text = !getKey() ? (recordingNow() ? "Recording is safe. The report needs a Groq key: add it now or after Stop." : "One-time setup before your first meeting: connect Groq (free) so MIA can write the report.")
+      : !net.ok ? net.msg
+      : limit ? limitMsg(net.limitTill)
+      : oa.why && oa.rest > Date.now() && getOpenAIKey() && (recordingNow() || running) ? oa.why + ". Using Groq's Whisper for now. Nothing is lost." : "";
+    $("netText").textContent = text;
+    $("netSetup").classList.toggle("hidden", !!getKey());
+    bar.classList.toggle("hidden", !text);
+  }
+  const limitMsg = till => "Groq's free limit is used up for now. MIA continues by itself at about " + new Date(till).toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit" }) + ". Everything so far is saved.";
+
+  // ---------- Free limits, per model ----------
+  class LimitError extends Error { constructor(till) { super(limitMsg(till)); this.till = till; } }
+  class ModelError extends Error {}
+  class TooLargeError extends Error {}
+  const limits = {};   // model -> time when it can be used again
+  const limitedFor = m => Math.max(0, (limits[m] || 0) - Date.now());
+  // "Please try again in 7m12.5s", "1h2m3s", "350ms"
+  function retryMs(res, msg) {
+    const h = parseFloat(res.headers.get("retry-after"));
+    if (h > 0) return h * 1000;
+    const m = /try again in\s+(?:(\d+)h)?(?:(\d+)m(?!s))?(?:([\d.]+)s)?(?:([\d.]+)ms)?/i.exec(msg || "");
+    const ms = m ? ((+m[1] || 0) * 3600 + (+m[2] || 0) * 60 + (+m[3] || 0)) * 1000 + (+m[4] || 0) : 0;
+    return ms || (/per day|\((?:TPD|RPD|ASD)\)/i.test(msg) ? 3600000 : /per hour|\(ASH\)/i.test(msg) ? 300000 : 20000);
+  }
+  // shown: the time to tell the user, when this is only one step of a longer wait.
+  async function waitUntil(till, shown) {
+    till = Math.max(till, Date.now() + 1000); shown = Math.max(till, shown || 0);
+    net.limitTill = shown; renderNet();
+    if (shown === till && till - Date.now() > 20000) diag("Free limit reached, waiting " + Math.round((till - Date.now()) / 1000) + " s");
+    setWaitNote(shown - Date.now() > 90000 ? limitMsg(shown) : "Free limit reached for a moment. Continuing in a few seconds…");
+    // Short sleeps: timers stop while the iPhone is locked, the clock doesn't.
+    while (Date.now() < till) await sleep(Math.min(2000, till - Date.now() + 50));
+    net.limitTill = 0; setWaitNote(""); renderNet();
+  }
+  // Today's use of each text model on this iPhone (an estimate of Groq's count).
+  const today = () => new Date().toISOString().slice(0, 10);
+  function usage() { try { const u = JSON.parse(localStorage.getItem("mia-usage") || "{}"); if (u.day === today()) return u; } catch {} return { day: today(), m: {} }; }
+  function addUse(model, tokens) { const u = usage(), x = u.m[model] = u.m[model] || { t: 0, r: 0 }; x.t += tokens || 0; x.r++; try { localStorage.setItem("mia-usage", JSON.stringify(u)); } catch {} }
+
+  // One request to Groq. Waits out a blocked/lost network; throws LimitError
+  // (free limit), ModelError (model gone), TooLargeError or KeyError.
+  async function groq(path, body) {
+    const isForm = body instanceof FormData;
+    const model = isForm ? body.get("model") : body.model;
+    let fails = 0, busy = 0;
+    for (;;) {
+      const key = getKey();
+      if (!key) throw new KeyError("Set up Groq first.");
+      if (limitedFor(model)) throw new LimitError(limits[model]);
+      await reachable();
+      let res, data;
+      const ctl = new AbortController(), timer = setTimeout(() => ctl.abort(), 120000);
       try {
         res = await fetch(GROQ + path, {
           method: "POST",
-          headers: body instanceof FormData ? { Authorization: "Bearer " + key } : { Authorization: "Bearer " + key, "Content-Type": "application/json" },
-          body: body instanceof FormData ? body : JSON.stringify(body),
+          headers: isForm ? { Authorization: "Bearer " + key } : { Authorization: "Bearer " + key, "Content-Type": "application/json" },
+          body: isForm ? body : JSON.stringify(body),
           signal: ctl.signal
         });
+        data = await res.json().catch(e => { if (e && e.name === "AbortError") throw e; return {}; });
+      } catch {
+        fails++;
+        // One failure can be a blip; check at once whether Groq is reachable at all.
+        if (fails === 1) await probe(); else setNet(false, NET_MSG);
+        await sleep(Math.min(30000, 2000 * fails));
+        continue;
       } finally { clearTimeout(timer); }
-    } catch {
-      if (attempt < 6) { await sleep(5000 * (attempt + 1)); return groq(path, body, attempt + 1); }
-      throw new Error("No internet connection. Tap Continue when you're back online.");
-    }
-    if (res.status === 401) throw new KeyError("Groq didn't accept the saved key. Paste a new one.");
-    // 403 = Groq refused this network or account, not a wrong key: don't ask for the key again.
-    if (res.status === 403) throw new Error(BLOCKED_MSG);
-    if ((res.status === 429 || res.status >= 500) && attempt < 10) {
-      const wait = parseFloat(res.headers.get("retry-after")) || 15 * (attempt + 1);
-      setWaitNote(res.status === 429 ? "Free limit reached for a moment. Waiting " + Math.ceil(wait) + " s…" : "Groq is busy. Retrying…");
-      await sleep(Math.min(wait, 120) * 1000);
-      setWaitNote("");
-      return groq(path, body, attempt + 1);
-    }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
       const msg = (data.error && data.error.message) || "";
-      // A model picked from the list was retired: go back to the safe default once.
-      if ((res.status === 400 || res.status === 404) && /model/i.test(msg)) {
-        const kind = body instanceof FormData ? "groqStt" : "groqLlm";
-        const cur = body instanceof FormData ? body.get("model") : body.model;
-        if (cur && cur !== MODEL_PREFS[kind].def) {
-          dropModel(kind);
-          if (body instanceof FormData) body.set("model", MODEL_PREFS[kind].def); else body.model = MODEL_PREFS[kind].def;
-          return groq(path, body, attempt);
-        }
+      if (res.status === 401) throw new KeyError("Groq didn't accept the saved key. Paste a new one.");
+      // 403 = this network or account is refused, not a wrong key: don't ask for the key again.
+      if (res.status === 403) {
+        if (/model/i.test(msg)) throw new ModelError(msg);
+        setNet(false, BLOCKED_MSG); continue;
       }
-      throw new Error(msg || "Groq error " + res.status);
+      if (!net.ok) setNet(true);
+      if (net.lost) { net.lost = false; toast("Connected again. MIA is catching up."); }
+      if (res.status === 429) {
+        limits[model] = Date.now() + retryMs(res, msg) + 500;
+        throw new LimitError(limits[model]);
+      }
+      if (res.status >= 500) {
+        if (++busy > 6) throw new Error("Groq is having problems right now. Try again in a few minutes.");
+        setWaitNote("Groq is busy. Retrying…"); await sleep(4000 * busy); setWaitNote("");
+        continue;
+      }
+      if (res.status === 413) throw Object.assign(new TooLargeError(msg || "Too large"), { over: (() => { const m = /Limit (\d+), Requested (\d+)/i.exec(msg); return m ? m[2] - m[1] : 0; })() });
+      if (!res.ok) {
+        if ((res.status === 400 || res.status === 404) && /model/i.test(msg) && !/reasoning/i.test(msg)) throw new ModelError(msg);
+        throw new Error(msg || "Groq error " + res.status);
+      }
+      addUse(model, data.usage && data.usage.total_tokens);
+      return data;
     }
-    return data;
+  }
+  // A model that is gone or not allowed: forget it and use the others.
+  function retire(model, e) {
+    limits[model] = Date.now() + 6 * 3600 * 1000;
+    for (const kind of Object.keys(MODEL_PREFS)) if (models[kind] === model && model !== MODEL_PREFS[kind].def) dropModel(kind);
+    diag("Model " + model + " can't be used (" + (e.message || "").slice(0, 120) + ")");
   }
 
   let waitNote = "";
-  function setWaitNote(t) { waitNote = t; renderDetail(); }
+  function setWaitNote(t) { waitNote = t; const j = state.jobs.find(x => x.id === running); if (j) j.stepAt = Date.now(); renderDetail(); }
 
   function stamp(sec) {
     sec = Math.max(0, Math.floor(sec));
@@ -708,64 +817,38 @@
     }
   }
 
-  // ---------- Typhoon ASR (optional, Thai accuracy boost) ----------
-  const TYPHOON = "https://api.opentyphoon.ai/v1";
-  const TYPHOON_KEY = "mia-typhoon-key";
-  const getTyphoonKey = () => { try { return localStorage.getItem(TYPHOON_KEY) || ""; } catch { return ""; } };
   // File name with the right extension, so the service knows the format.
   const fileName = blob => "part." + (/wav/.test(blob.type) ? "wav" : /webm/.test(blob.type) ? "webm" : /ogg/.test(blob.type) ? "ogg" : /mpeg|mp3/.test(blob.type) ? "mp3" : "m4a");
-  async function typhoonFile(blob, attempt = 0) {
-    const form = new FormData();
-    form.append("file", blob, fileName(blob));
-    const tyModel = useModel("typhoon");
-    form.append("model", tyModel);
-    const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 90000);
-    let res;
-    try {
-      res = await fetch(TYPHOON + "/audio/transcriptions", { method: "POST", headers: { Authorization: "Bearer " + getTyphoonKey() }, body: form, signal: ctl.signal });
-    } catch (e) {
-      if (attempt < 1 && e.name !== "AbortError") { await sleep(3000); return typhoonFile(blob, attempt + 1); }
-      throw e;
-    } finally { clearTimeout(timer); }
-    if ((res.status === 429 || res.status >= 500) && attempt < 3) { await sleep(5000 * (attempt + 1)); return typhoonFile(blob, attempt + 1); }
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok && tyModel !== MODEL_PREFS.typhoon.def && (res.status === 400 || res.status === 404)) { dropModel("typhoon"); return typhoonFile(blob, attempt); }
-    if (!res.ok) {
-      const d = data.error && (data.error.message || data.error) || data.detail || data.message || "";
-      throw new Error("HTTP " + res.status + (res.status === 401 || res.status === 403 ? " (key not accepted)" : "") + (d ? " · " + String(typeof d === "string" ? d : JSON.stringify(d)).slice(0, 160) : ""));
-    }
-    return (data.text || "").trim();
-  }
-  // One-minute pieces keep each upload small and give rough time anchors.
-  async function typhoonPart(p) {
-    if (!p.samples) { const text = await typhoonFile(p.blob); return text ? "[" + stamp(p.offset) + "] " + text : ""; }
-    const step = 60 * p.rate, out = [];
-    for (let s = 0, k = 0; s < p.samples.length; s += step, k++) {
-      const text = await typhoonFile(wav(p.samples.subarray(s, Math.min(p.samples.length, s + step)), p.rate));
-      if (text) out.push("[" + stamp(p.offset + k * 60) + "] " + text);
-    }
-    return out.join("\n");
-  }
-
-  // ---------- OpenAI transcription (optional, paid, off by default) ----------
-  // Best Thai+English accuracy. Only used when the user saves an OpenAI key.
+  // ---------- OpenAI transcription (paid; the main ears once a key is saved) ----------
+  // Best Thai+English accuracy. Groq's Whisper is the fallback.
   const OPENAI = "https://api.openai.com/v1";
   const OPENAI_KEY = "mia-openai-key";
   const getOpenAIKey = () => { try { return localStorage.getItem(OPENAI_KEY) || ""; } catch { return ""; } };
+  const NO_CREDIT = "the account has no credit left. Add credit at platform.openai.com → Billing";
   async function openaiFile(blob, attempt = 0) {
     const form = new FormData();
     form.append("file", blob, fileName(blob));
     const model = useModel("openai");
     form.append("model", model);
-    form.append("language", "th");
     const terms = getTerms();
-    form.append("prompt", ("Thai speech with English business terms kept in English, e.g. risk, KPI, audit, compliance, deadline" + (terms ? ", " + terms : "")).slice(0, 400));
+    // gpt-transcribe takes several languages and a list of terms; older models take one language.
+    if (/^gpt-transcribe/i.test(model)) {
+      form.append("languages[]", "th"); form.append("languages[]", "en");
+      form.append("prompt", "A business meeting in Thai. English business terms are kept in English, e.g. risk, KPI, audit, compliance, deadline.");
+      for (const k of terms.split(/[,\n]+/).map(x => x.replace(/[<>]/g, "").trim()).filter(Boolean).slice(0, 40)) form.append("keywords[]", k);
+    } else {
+      form.append("language", "th");
+      form.append("prompt", ("Thai speech with English business terms kept in English, e.g. risk, KPI, audit, compliance, deadline" + (terms ? ", " + terms : "")).slice(0, 400));
+    }
     const ctl = new AbortController();
-    const timer = setTimeout(() => ctl.abort(), 120000);
+    const timer = setTimeout(() => ctl.abort(), 60000);
     let res;
     try {
       res = await fetch(OPENAI + "/audio/transcriptions", { method: "POST", headers: { Authorization: "Bearer " + getOpenAIKey() }, body: form, signal: ctl.signal });
+    } catch (e) {
+      // One dropped request must not switch OpenAI off: try once more.
+      if (attempt < 1 && e.name !== "AbortError") { await sleep(1500); return openaiFile(blob, attempt + 1); }
+      throw e;
     } finally { clearTimeout(timer); }
     const data = await res.json().catch(() => ({}));
     const msg = (data.error && data.error.message) || "";
@@ -774,6 +857,7 @@
       try { localStorage.setItem("mia-models", JSON.stringify(models)); } catch {}
       return openaiFile(blob, attempt);
     }
+    if (res.status === 429 && /quota|billing|credit/i.test(msg + ((data.error && data.error.code) || ""))) throw new Error(NO_CREDIT);
     if ((res.status === 429 || res.status >= 500) && attempt < 4) { await sleep(4000 * (attempt + 1)); return openaiFile(blob, attempt + 1); }
     if (res.status === 401) throw new Error("OpenAI didn't accept the key");
     if (!res.ok) throw new Error(msg || "OpenAI " + res.status);
@@ -798,10 +882,9 @@
     return out.filter(Boolean).join("\n");
   }
 
-  async function transcribePart(blob, offset, lang, name) {
+  async function transcribePart(blob, offset, lang, name, heard) {
     const form = new FormData();
     form.append("file", blob, (name || "part") + (blob.type === "audio/wav" ? ".wav" : ".m4a"));
-    form.append("model", useModel("groqStt"));
     form.append("response_format", "verbose_json");
     form.append("temperature", "0");
     // Meetings are Thai with English terms mixed in. Fixing the language to
@@ -810,8 +893,19 @@
     form.append("language", "th");
     const terms = getTerms();
     form.append("prompt", ("ภาษาไทยที่มีคำภาษาอังกฤษปน เช่น risk, action item, deadline, KPI, audit, compliance" + (terms ? ", " + terms : "")).slice(0, 400));
-    const data = await groq("/audio/transcriptions", form);
-    const segs = Array.isArray(data.segments) ? data.segments : [];
+    // Best Whisper first; when its free limit is used up, the faster Whisper.
+    let data;
+    for (;;) {
+      const list = [...new Set([useModel("groqStt"), MODEL_PREFS.groqStt.def, useModel("groqSttAlt"), MODEL_PREFS.groqSttAlt.def])];
+      const m = list.find(x => !limitedFor(x));
+      if (!m) throw new LimitError(Math.min(...list.map(x => limits[x])));
+      form.set("model", m);
+      try { data = await groq("/audio/transcriptions", form); if (heard) heard(m); break; }
+      catch (e) { if (e instanceof ModelError) retire(m, e); else if (!(e instanceof LimitError)) throw e; }
+    }
+    // Whisper invents text on silence and flags it itself: drop only those lines.
+    const segs = (Array.isArray(data.segments) ? data.segments : []).filter(s => !(s.no_speech_prob > 0.6 && s.avg_logprob < -1));
+    if (!segs.length && Array.isArray(data.segments) && data.segments.length) return "";
     if (!segs.length) return (data.text || "").trim() ? "[" + stamp(offset) + "] " + data.text.trim() : "";
     return segs.map(s => (s.text || "").trim() ? "[" + stamp(offset + (s.start || 0)) + "] " + s.text.trim() : "").filter(Boolean).join("\n");
   }
@@ -820,7 +914,7 @@
   // notes keep the default model.
   const BRAIN_MODEL_KEY = "mia-brain";
   const reportModel = () => { try { return localStorage.getItem(BRAIN_MODEL_KEY) || useModel("groqLlm"); } catch { return useModel("groqLlm"); } };
-  async function chat(system, user, maxTokens, effort, model) {
+  async function chat(system, user, maxTokens, effort, model, info) {
     model = model || useModel("groqLlm");
     const body = {
       model,
@@ -829,12 +923,57 @@
       max_completion_tokens: maxTokens
     };
     // Only reasoning models accept this setting.
-    if (/gpt-oss|qwen3/i.test(model)) body.reasoning_effort = /qwen3/i.test(model) ? "default" : (effort || "low");
-    if (/qwen3/i.test(model)) body.reasoning_format = "hidden";
-    const data = await groq("/chat/completions", body);
-    if (data && data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content)
-      data.choices[0].message.content = data.choices[0].message.content.replace(/<think>[\s\S]*?<\/think>/g, "");
-    return ((data.choices && data.choices[0] && data.choices[0].message && data.choices[0].message.content) || "").trim();
+    if (/gpt-oss/i.test(model)) body.reasoning_effort = effort === "none" ? "low" : effort || "low";
+    if (/qwen3/i.test(model)) { body.reasoning_effort = effort === "medium" ? "default" : "none"; body.reasoning_format = "hidden"; }
+    let data;
+    for (;;) {
+      try { data = await groq("/chat/completions", body); break; }
+      catch (e) {
+        if (body.reasoning_effort && /reasoning/i.test(e.message || "") && !(e instanceof LimitError)) { delete body.reasoning_effort; delete body.reasoning_format; continue; }
+        // Groq counts the room for the answer too: ask for a little less.
+        const less = body.max_completion_tokens - (e.over || 1200) - 100;
+        if (e instanceof TooLargeError && less >= Math.min(1500, maxTokens * 0.6)) { body.max_completion_tokens = less; continue; }
+        throw e;
+      }
+    }
+    const c = data.choices && data.choices[0] || {};
+    if (info) info.cut = c.finish_reason === "length";
+    return ((c.message && c.message.content) || "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
+  }
+  // Chooses the text model for a task, so one used-up free limit never stops MIA.
+  //   report: the best model; waits up to 75 s for it before using another.
+  //   notes:  the best model, else the second one, else waits.
+  //   polish: fixes the transcript. Optional: gives up (keeps the raw text)
+  //           rather than wait, and leaves daily budget for the report.
+  //   small:  quick decisions, on the second model first.
+  const POLISH_TOKENS = 120000, POLISH_REQUESTS = 50;
+  async function think(use, system, user, maxTokens, effort, used) {
+    let empty = 0;
+    for (;;) {
+      const main = useModel("groqLlm"), alt = useModel("groqAlt");
+      let list = use === "report" ? [reportModel(), main, alt, "openai/gpt-oss-20b"] : use === "small" || use === "polishLast" ? [alt, main] : [main, alt];
+      if (use === "polish" || use === "polishLast") { const x = usage().m[main]; if (x && (x.t > POLISH_TOKENS || x.r > POLISH_REQUESTS)) list = [alt]; }
+      list = [...new Set(list)];
+      const best = list[0], free = list.find(m => !limitedFor(m));
+      let m = use === "report" && limitedFor(best) <= 75000 ? best : free || list.reduce((a, b) => limitedFor(a) <= limitedFor(b) ? a : b);
+      if (limitedFor(m)) {
+        if (/^polish|Live$/.test(use) && limitedFor(m) > 20000) throw new LimitError(limits[m]);
+        await waitUntil(limits[m]);
+      }
+      const info = {};
+      try {
+        const out = await chat(system, user, maxTokens, empty ? "low" : effort, m, info);
+        // Thinking can eat the whole answer: once more with less thinking.
+        if (use === "report" && (!out || info.cut) && !empty) { empty++; diag("Report " + (out ? "cut short" : "came back empty") + " (" + m + "), trying again"); continue; }
+        if (use === "report" && !out) throw new Error("The report came back empty. Tap Write minutes now to try again.");
+        if (used) used(m);
+        return out;
+      } catch (e) {
+        if (e instanceof LimitError) continue;
+        if (e instanceof ModelError) { retire(m, e); if (list.some(x => limitedFor(x) < 3600000)) continue; }
+        throw e;
+      }
+    }
   }
 
   // Shrinks notes until they fit one request, then writes the minutes.
@@ -929,7 +1068,7 @@
     const t = job.transcript || "";
     const sample = t.length > 6000 ? t.slice(0, 3000) + "\n...\n" + t.slice(Math.floor(t.length / 2), Math.floor(t.length / 2) + 1500) + "\n...\n" + t.slice(-1500) : t;
     try {
-      const out = (await chat(CLASSIFY_PROMPT, sample, 400, "low")).toLowerCase();
+      const out = (await think("small", CLASSIFY_PROMPT, sample, 400, "low")).toLowerCase();
       const m = out.match(/\b(meeting|talk|field|story|other)\b/);
       if (m) return m[1];
     } catch {}
@@ -973,7 +1112,7 @@
       const r = res[shown]; if (!r || !r.text) return;
       try { localStorage.setItem(BRAIN_MODEL_KEY, shown); } catch {}
       if (job.minutes && !job.minutesMia) job.minutesMia = job.minutes;
-      job.minutes = r.text; job.brainModel = shown;
+      job.minutes = r.text; job.brainModel = shown; job.pasted = false;
       await saveJob(job); d.close(); render(); renderModels();
       toast("Reports now use " + brainName(shown) + ".");
     };
@@ -1012,7 +1151,7 @@
       if (!res.openai || !res.openai.text) return;
       job.transcriptFree = job.transcriptFree || job.transcript;
       if (job.minutes && !job.minutesMia) job.minutesMia = job.minutes;
-      job.transcript = res.openai.text; job.engine = "openai"; job.transcriptComplete = true;
+      job.transcript = res.openai.text; job.engine = "openai"; job.heardBy = [useModel("openai")]; job.preNotes = null; job.parts = []; job.transcriptComplete = true;
       job.minutes = ""; job.status = "queued"; job.progress = 0; job.reportFrom = 80;
       await saveJob(job); d.close(); state.tab = "minutes"; render();
       processJob(job);
@@ -1020,7 +1159,7 @@
     draw();
     if (!d.open) d.showModal();
     try {
-      const sp = await splitAudio(job.audio);
+      const sp = await splitAudio(await ensureAudio(job));
       const parts = [];
       for (let i = 0; i < sp.count; i++) parts.push(await openaiPart(sp.part(i)));
       res.openai = { text: parts.filter(Boolean).join("\n") || "(OpenAI heard nothing)" };
@@ -1028,7 +1167,15 @@
     } catch (e) { res.openai = { error: why(e, "OpenAI") }; }
     if (d.open) draw();
   }
-  const earsName = e => ({ openai: "OpenAI", "typhoon+whisper": "Whisper + Typhoon", whisper: "Whisper only" })[e] || "unknown";
+  // Shown under each report: what really heard and wrote it, fallbacks included.
+  const modelName = id => ({ typhoon: "Typhoon (SCB 10X)" })[id] || String(id).replace(/^[^/]+\//, "");
+  function madeBy(job) {
+    const kids = (job.childIds || []).map(id => state.jobs.find(j => j.id === id)).filter(Boolean);
+    const ears = [...new Set([job, ...kids].flatMap(j => j.heardBy || []))];
+    return [ears.length ? "Heard by " + ears.map(modelName).join(" + ") : job.engine ? "Heard by " + earsName(job.engine) : "",
+      job.pasted ? "Report pasted by you" : job.brainModel ? "Written by " + modelName(job.brainModel) : ""].filter(Boolean).join(" · ");
+  }
+  const earsName = e => ({ openai: "OpenAI", "typhoon+whisper": "Whisper + Typhoon", whisper: "Whisper only", typhoon: "Typhoon only" })[e] || "unknown";
 
   async function writeMinutes(job) {
     const transcript = job.transcript || "";
@@ -1038,37 +1185,58 @@
     setStep(job, "Writing the report", r0 + (99 - r0) * 0.15, 99, Math.min(90, 15 + transcript.length / 800));
     if (kind) job.detectedKind = kind;
     const prompt = finalPrompt(job, kind);
+    const wrote = m => { job.brainModel = m; };
     if (getOpenAIKey() && brainOn() && transcript.length < 600000) {
-      try { const r = takeType(job, await openaiChat(prompt, "Transcript:\n" + transcript)); job.brain = "openai"; return r; }
+      try { const r = takeType(job, await openaiChat(prompt, "Transcript:\n" + transcript)); job.brain = "openai"; wrote(useModel("openaiLlm")); return r; }
       catch (e) { warnJob(job, why(e, "OpenAI report") + " → used the free brain"); toast("OpenAI couldn't write the report. Using the free brain."); }
     }
     job.brain = "groq";
-    if (transcript.length <= ONE_SHOT_CHARS) return takeType(job, await chat(prompt, "Transcript:\n" + transcript, 4000, "medium", reportModel()));
-    let notes;
-    if ((job.parts || []).some(p => p && p.notes)) {
-      notes = job.parts.map((p, i) => "Part " + (i + 1) + " (from " + stamp(i * PART_SECONDS) + "):\n" + (p.notes || ""));
-    } else {
-      // Live text has no audio parts: take notes from ~6,000-character pieces.
-      const lines = transcript.split("\n"), pieces = [];
+    if (transcript.length <= ONE_SHOT_CHARS) return takeType(job, await think("report", prompt, "Transcript:\n" + transcript, 3600, "medium", wrote));
+    let notes, tail = "";
+    // ~6,000-character pieces of transcript → short notes.
+    const noteAll = async text => {
+      const pieces = [];
       let cur = "";
-      for (const l of lines) { if (cur && (cur + l).length > 6000) { pieces.push(cur); cur = ""; } cur += l + "\n"; }
+      for (const l of text.split("\n")) { if (cur && (cur + l).length > 6000) { pieces.push(cur); cur = ""; } cur += l + "\n"; }
       if (cur.trim()) pieces.push(cur);
-      notes = [];
-      for (let i = 0; i < pieces.length; i++) notes.push("Part " + (i + 1) + ":\n" + await chat(PART_PROMPT, "Part " + (i + 1) + " of " + pieces.length + ":\n" + pieces[i], 900));
-    }
-    while (notes.join("\n\n").length > NOTES_BATCH_CHARS && notes.length > 1) {
-      const groups = [];
-      let cur = [];
-      for (const n of notes) {
-        if (cur.length && (cur.join("\n\n") + n).length > NOTES_BATCH_CHARS) { groups.push(cur); cur = []; }
-        cur.push(n);
+      const out = [];
+      for (const p of pieces) out.push(await think("notes", PART_PROMPT, "One part of the transcript:\n" + p, 800, "low"));
+      return out;
+    };
+    if (job.preNotes && job.preNotes.length) {
+      // Notes were already taken while recording; only the end is left.
+      notes = [...job.preNotes]; tail = job.preTail || "";
+      if (tail.length > 3500) { notes.push(...await noteAll(tail)); tail = ""; }
+    } else if ((job.parts || []).some(p => p && p.notes)) notes = job.parts.map(p => p.notes || "").filter(Boolean);
+    else notes = await noteAll(transcript);
+    for (let round = 0, target = NOTES_BATCH_CHARS; ; round++) {
+      // Merge until everything fits one request (at most a few rounds).
+      while (notes.length > 1 && notes.join("\n\n").length + tail.length > target && round < 6) { notes = await mergeOnce(notes); round++; }
+      try {
+        const body = "Notes, in order:\n\n" + notes.map((n, i) => "Part " + (i + 1) + ":\n" + n).join("\n\n") + (tail.trim() ? "\n\nTranscript of the last minutes (not in the notes yet):\n" + tail : "");
+        return takeType(job, await think("report", prompt, body, 3600, "medium", wrote));
+      } catch (e) {
+        if (!(e instanceof TooLargeError) || round >= 6) throw e;
+        target = Math.round(target * 0.7);
+        if (tail) { notes.push(...await noteAll(tail)); tail = ""; }
+        else if (notes.length === 1) notes = [await think("notes", PART_PROMPT, "Shorten these notes. Keep every decision, action, risk, number and (mm:ss) time:\n\n" + notes[0], 800, "low")];
       }
-      if (cur.length) groups.push(cur);
-      const merged = [];
-      for (const g of groups) merged.push(await chat(PART_PROMPT, "Merge these notes. Group them by topic (not time order): a point that returns to an earlier topic goes under that topic. Keep every decision, action, risk and key point, the (mm:ss) times, and any later corrections:\n\n" + g.join("\n\n"), 900));
-      notes = merged;
     }
-    return takeType(job, await chat(prompt, "Notes, in order:\n\n" + notes.join("\n\n"), 4000, "medium", reportModel()));
+  }
+  const MERGE_NOTES = "Merge these notes. Group them by topic (not time order): a point that returns to an earlier topic goes under that topic. Keep every decision, action, risk and key point, the (mm:ss) times, and any later corrections:\n\n";
+  const mergeNotes = (list, use = "notes") => think(use, PART_PROMPT.replace("at most 15", "at most 20"), MERGE_NOTES + list.join("\n\n"), 1000, "low");
+  // Neighbouring notes are merged in groups of about 6,000 characters (always at least two).
+  async function mergeOnce(notes) {
+    const groups = [];
+    let cur = [];
+    for (const n of notes) {
+      if (cur.length > 1 && (cur.join("\n\n") + n).length > 6000) { groups.push(cur); cur = []; }
+      cur.push(n);
+    }
+    if (cur.length) groups.push(cur);
+    const out = [];
+    for (const g of groups) out.push(g.length > 1 ? await mergeNotes(g) : g[0]);
+    return out;
   }
 
   let running = null;
@@ -1082,35 +1250,41 @@
     if (window.MIABackup) window.MIABackup.jobDone();
   }
 
-  // One piece of audio → best transcript: OpenAI if on, otherwise Whisper and
-  // Typhoon in parallel, then merged (or cleaned) by the brain.
+  // One piece of audio → best transcript: OpenAI once a key is saved. If it
+  // doesn't answer, Groq's Whisper takes over (then OpenAI is tried again after
+  // 5 minutes) and the user is told.
+  const oa = { rest: 0, why: "" };
   async function listenPart(job, p, out, tag, mFrom, mTo) {
-          let best = "";
-          if (getOpenAIKey() && !job.oaWarned) {
-            best = await openaiPart(p).catch(e => { if (!job.oaWarned) { job.oaWarned = true; warnJob(job, why(e, "OpenAI") + " → used the free engines"); toast("OpenAI didn't answer. Using the free engines."); } return ""; });
+          const heard = m => { job.heardBy = [...new Set([...(job.heardBy || []), m])]; };
+          let best = null;
+          for (let round = 0; best == null && getOpenAIKey() && oa.rest < Date.now(); round++) {
+            try { best = await openaiPart(p); oa.why = ""; renderNet(); }
+            catch (e) {
+              // Is the whole connection down? Then wait for it instead of blaming OpenAI.
+              if (round < 3 && (e instanceof TypeError || e.name === "AbortError")) { await probe(); if (!net.ok) { await reachable(); continue; } }
+              oa.rest = Date.now() + 5 * 60000; oa.why = why(e, "OpenAI"); renderNet();
+              warnJob(job, oa.why + ". Groq's Whisper was used for some or all of this recording.");
+            }
           }
-          if (best) {
-            out.raw = best; out.text = best; job.engine = "openai";
+          if (best != null) {
+            out.raw = best; out.text = best; job.engine = "openai"; heard(useModel("openai"));
           } else {
-          // Whisper (Groq) and, if connected, Typhoon listen to the same part.
-          const [raw, thai] = await Promise.all([
-            transcribePart(p.blob, p.offset, job.lang, p.name),
-            getTyphoonKey() ? typhoonPart(p).catch(e => { if (!job.tyWarned) { job.tyWarned = true; warnJob(job, why(e, "Typhoon") + " → used Whisper only"); toast("Typhoon didn't answer. Using Whisper only (see the note on this job)."); } return ""; }) : Promise.resolve("")
-          ]);
-          out.raw = raw;
-          out.thai = thai;
-          out.text = raw;
-          job.engine = thai ? "typhoon+whisper" : "whisper";
-          // Second pass: merge with Typhoon, or fix misheard words from context.
+          let raw = null;
+          while (raw == null) {
+            try { raw = await transcribePart(p.blob, p.offset, job.lang, p.name, heard); }
+            catch (e) { if (!(e instanceof LimitError)) throw e; await waitUntil(Math.min(e.till, Date.now() + 15000), e.till); }
+          }
+          out.raw = raw; out.text = raw; job.engine = "whisper";
+          // Second pass: fix misheard words from context.
           // Kept only if it keeps the time stamps and roughly the same length.
           if (raw.trim()) {
             try {
-              if (mTo != null) setStep(job, tag + (thai ? "Merging both versions" : "Fixing misheard words"), mFrom, mTo, 20);
+              if (mTo != null) setStep(job, tag + "Fixing misheard words", mFrom, mTo, 20);
+              const polish = job.live && !job.live() ? "polishLast" : "polish";
+              const room = Math.min(3500, 700 + Math.round(raw.length * 0.7));
               const terms = getTerms();
               const termNote = terms ? "\nNames and terms that may appear: " + terms : "";
-              const fixed = thai
-                ? await chat(MERGE_PROMPT + termNote, "Transcript A (Whisper):\n" + raw + "\n\nTranscript B (Typhoon):\n" + thai, 3500)
-                : await chat(CLEAN_PROMPT + termNote, raw, 3000);
+              const fixed = await think(polish, CLEAN_PROMPT + termNote, raw, room, "none");
               const stamps = t => (t.match(/^\[\d/gm) || []).length;
               if (fixed && stamps(fixed) >= stamps(raw) * 0.8 && fixed.length > raw.length * 0.6 && fixed.length < raw.length * 1.6) out.text = fixed;
             } catch (e) { if (e instanceof KeyError) throw e; }
@@ -1119,70 +1293,171 @@
   }
 
   // ---------- Background transcription while recording ----------
-  // The Record tab sends a small audio file every 2 minutes. Each one is
-  // transcribed at once (same engines as below), one after another. At Stop
-  // the job only waits for the last piece, then writes the report.
+  // The Record tab sends a small audio file about every 2 minutes. Each one is
+  // saved on this iPhone first, then transcribed (same engines as below), one
+  // after another, and short notes are taken along the way. At Stop only the
+  // last piece and the report are left. Pieces survive a blocked network, the
+  // free limit, a missing key and MIA being closed: they simply wait.
   const pre = {};
-  const preReady = () => !!getKey();
-  function preText(rid) {
-    const P = pre[rid];
-    return P ? P.segs.filter(x => x && x.text).map(x => x.text).join("\n") : "";
-  }
-  // One background piece. A network drop doesn't lose it: it is tried again
-  // (after the connection is back), and once more at Stop if still missing.
-  const waitOnline = ms => navigator.onLine === false ? new Promise(ok => { const t = setTimeout(ok, ms); window.addEventListener("online", () => { clearTimeout(t); ok(); }, { once: true }); }) : Promise.resolve();
-  async function runSeg(P, idx, tries) {
-    const S = P.segs[idx];
-    if (!S || !S.blob) return;
-    for (let attempt = 0; attempt < tries; attempt++) {
-      try {
-        await waitOnline(60000);
-        const split = await splitAudio(S.blob);
-        const texts = [];
-        for (let k = 0; k < split.count; k++) {
-          const p = split.part(k);
-          p.offset = S.offset + (p.offset || 0);
-          const out = {};
-          await listenPart(P.ctx, p, out, "", null, null);
-          if (out.text) texts.push(out.text);
-        }
-        S.text = texts.join("\n"); S.failed = false; S.blob = null;
-        return;
-      } catch (e) {
-        S.failed = true;
-        diag(why(e, "Background transcription of minute " + Math.round(S.offset / 60) + " (try " + (attempt + 1) + ")"));
-        if (e instanceof KeyError) return;
-        if (attempt + 1 < tries) await sleep(4000 * (attempt + 1));
-      }
-    }
-  }
-  function preSegment(rid, idx, blob, offset) {
-    if (!getKey() || !rid) return;
-    const P = pre[rid] = pre[rid] || { segs: [], chain: Promise.resolve(), ctx: { id: "pre-" + rid, background: true, warnings: [], lang: state.lang } };
-    P.segs[idx] = { offset, text: null, blob };
-    P.chain = P.chain.then(async () => {
-      await runSeg(P, idx, 3);
-      if (window.MIAPreview) window.MIAPreview(rid, preText(rid));
+  const PIECE_TRIES = 4;
+  let pieceDb = null;
+  function pieces(store, mode, fn) {
+    pieceDb = pieceDb || new Promise((ok, bad) => {
+      const r = indexedDB.open("mia-pieces", 1);
+      r.onupgradeneeded = () => { r.result.createObjectStore("pieces", { keyPath: ["rid", "idx"] }); r.result.createObjectStore("meta", { keyPath: "rid" }); };
+      r.onsuccess = () => ok(r.result); r.onerror = () => bad(r.error);
     });
+    return pieceDb.then(db => new Promise((ok, bad) => {
+      const t = db.transaction(store, mode), q = fn(t.objectStore(store));
+      t.oncomplete = () => ok(q && q.result);
+      t.onerror = t.onabort = () => bad(t.error || new Error("storage error"));
+    }));
   }
-  // Used by processJob: the transcript from the background pieces. Pieces that
-  // failed are tried again here, one by one; only if a piece is truly missing
-  // is the whole recording transcribed again.
-  async function takePre(job) {
-    const P = pre[job.preId];
-    if (!P) return null;
-    await P.chain;
-    for (let i = 0; i < P.segs.length; i++) {
-      const S = P.segs[i];
-      if (S && S.failed && S.blob) { setStep(job, "Catching up on minute " + Math.round(S.offset / 60), job.progress || 3, 80, 25); await runSeg(P, i, 3); }
+  const ofRid = rid => IDBKeyRange.bound([rid, 0], [rid, Infinity]);
+  const savePiece = row => pieces("pieces", "readwrite", s => s.put(row)).then(() => true, e => { diag("Couldn't save a piece (" + (e && (e.name || e.message)) + ")"); return false; });
+  const pieceCount = rid => pieces("pieces", "readonly", s => s.getAllKeys(ofRid(rid))).then(k => k.length ? k[k.length - 1][1] + 1 : 0, () => 0);
+  function dropPieces(rid) {
+    delete pre[rid];
+    pieces("pieces", "readwrite", s => s.delete(ofRid(rid))).catch(() => {});
+    pieces("meta", "readwrite", s => s.delete(rid)).catch(() => {});
+  }
+  // Leftovers that no unfinished job needs are removed after 3 days.
+  async function sweepPieces() {
+    try {
+      const keep = new Set(state.jobs.filter(j => !j.transcriptComplete).map(j => j.preId));
+      for (const m of await pieces("meta", "readonly", s => s.getAll())) if (!keep.has(m.rid) && !pre[m.rid] && Date.now() - m.at > 3 * 86400000) dropPieces(m.rid);
+    } catch {}
+  }
+  function newP(rid) {
+    const P = { rid, at: Date.now(), segs: [], notes: [], noted: 0, final: false, pumping: null };
+    P.ctx = { id: "pre-" + rid, background: true, warnings: [], lang: state.lang, live: () => !P.final };
+    return P;
+  }
+  const saveMeta = P => pieces("meta", "readwrite", s => s.put({ rid: P.rid, at: P.at, notes: P.notes, noted: P.noted, merged: P.merged || 0, engine: P.ctx.engine || "", heardBy: P.ctx.heardBy || [] })).catch(() => {});
+  async function loadP(rid) {
+    if (pre[rid]) return pre[rid];
+    const P = newP(rid);
+    try {
+      const rows = await pieces("pieces", "readonly", s => s.getAll(ofRid(rid)));
+      const meta = await pieces("meta", "readonly", s => s.get(rid));
+      for (const r of rows) P.segs[r.idx] = { offset: r.offset, text: r.text, tries: 0 };
+      if (meta) { P.at = meta.at; P.notes = meta.notes || []; P.noted = meta.noted || 0; P.merged = meta.merged || 0; P.ctx.engine = meta.engine; P.ctx.heardBy = meta.heardBy || []; }
+    } catch (e) { diag(why(e, "Reading the saved pieces")); }
+    return pre[rid] || (pre[rid] = P);
+  }
+  const preReady = () => true;
+  const textOf = segs => segs.filter(x => x && x.text).map(x => x.text).join("\n");
+  function preText(rid) { return pre[rid] ? textOf(pre[rid].segs) : ""; }
+
+  async function runSeg(P, idx) {
+    const S = P.segs[idx];
+    try {
+      let blob = S.blob;
+      if (!blob) { const row = await pieces("pieces", "readonly", s => s.get([P.rid, idx])); blob = row && row.buf && new Blob([row.buf], { type: row.type }); }
+      if (!blob) { S.tries = PIECE_TRIES; return; }
+      const split = await splitAudio(blob);
+      const texts = [];
+      for (let k = 0; k < split.count; k++) {
+        const p = split.part(k);
+        p.offset = S.offset + (p.offset || 0);
+        const out = {};
+        await listenPart(P.ctx, p, out, "", null, null);
+        if (out.text) texts.push(out.text);
+      }
+      S.text = texts.join("\n"); S.blob = null;
+      saveMeta(P);
+      await savePiece({ rid: P.rid, idx, offset: S.offset, text: S.text });
+    } catch (e) {
+      if (e instanceof KeyError) throw e;
+      S.tries++;
+      diag(why(e, "Background transcription of minute " + Math.round(S.offset / 60) + " (try " + S.tries + ")"));
+      if (S.tries < PIECE_TRIES) await sleep(4000 * S.tries);
     }
-    const ok = job.preCount > 0 && P.segs.length === job.preCount && P.segs.every(x => x && x.text != null && !x.failed);
-    if (!ok) { diag("Background transcript incomplete (" + P.segs.filter(x => x && x.text != null).length + "/" + job.preCount + "), re-listening to the whole recording"); return null; }
+  }
+  // Notes along the way (about every 6-7 minutes of speech), so a long meeting
+  // doesn't need them all after Stop.
+  async function takeNotes(P) {
+    if (getOpenAIKey() && brainOn()) return;
+    let end = P.noted, text = "";
+    while (text.length < 5000 && P.segs[end] && P.segs[end].text != null) text = textOf(P.segs.slice(P.noted, ++end));
+    if (text.length < 5000) return;
+    try {
+      const note = await think("notesLive", PART_PROMPT, "One part of the transcript:\n" + text, 800, "low");
+      if (!note) return;
+      P.notes.push(note); P.noted = end;
+      // Fold the oldest notes together once they no longer fit the final step.
+      if (P.notes.join("\n\n").length > NOTES_BATCH_CHARS - 1500) {
+        const from = P.merged || 0, group = P.notes.slice(from, from + 3);
+        if (group.length === 3) { const m = await mergeNotes(group, "notesLive"); if (m) { P.notes.splice(from, 3, m); P.merged = from + 1; } }
+      }
+      await saveMeta(P);
+    } catch (e) { if (e instanceof KeyError) throw e; diag(why(e, "Notes while recording")); }
+  }
+  const nextPiece = P => P.segs.findIndex(S => S && S.text == null && S.tries < PIECE_TRIES);
+  function pump(P) {
+    if (P.pumping) return P.pumping;
+    if (!getKey()) return Promise.resolve();
+    P.pumping = (async () => {
+      let i;
+      while ((i = nextPiece(P)) >= 0) {
+        await runSeg(P, i);
+        if (window.MIAPreview) window.MIAPreview(P.rid, preText(P.rid));
+        if (P.onStep) P.onStep();
+        if (!P.final) await takeNotes(P);
+      }
+    })().finally(() => { P.pumping = null; });
+    return P.pumping;
+  }
+  // partial = the piece still being recorded, saved now and then in case MIA closes.
+  async function preSegment(rid, idx, blob, offset, partial) {
+    if (!rid) return;
+    let S = null;
+    if (!partial) {
+      const P = pre[rid] = pre[rid] || newP(rid);
+      if (idx === 0) saveMeta(P);
+      S = P.segs[idx] = { offset, text: null, tries: 0, blob };
+      pump(P).catch(e => diag(why(e, "Background transcription")));
+    }
+    try {
+      const buf = await blob.arrayBuffer();
+      if (partial && pre[rid] && pre[rid].segs[idx]) return;   // the finished piece is already in
+      if (S && S.text != null) return;
+      const ok = await savePiece({ rid, idx, offset, text: null, buf, type: blob.type });
+      if (S && S.text != null) savePiece({ rid, idx, offset, text: S.text });
+      // A long wait (blocked network): keep the audio on disk, not in memory.
+      else if (S && ok && pre[rid] && pre[rid].segs.filter(x => x && x.blob).length > 3) S.blob = null;
+    } catch {}
+  }
+  // Used by processJob: the transcript from the background pieces. Only if they
+  // are mostly unusable is the whole recording transcribed again.
+  async function takePre(job) {
+    const P = await loadP(job.preId);
+    if (!P.segs.length) return null;
+    P.final = true;
+    const total = Math.max(job.preCount || 0, P.segs.length);
+    const step = () => {
+      const left = P.segs.filter(S => S && S.text == null && S.tries < PIECE_TRIES).length;
+      const from = 3 + 77 * (1 - left / total);
+      setStep(job, left > 1 ? "Transcribing · " + (total - left) + " of " + total + " parts done" : "Finishing the last minutes", from, Math.min(80, from + 77 / total), 15);
+    };
+    P.onStep = step; step();
+    for (const S of P.segs) if (S && S.text == null) S.tries = Math.min(S.tries, PIECE_TRIES - 2);
+    while (nextPiece(P) >= 0) { if (!getKey()) throw new KeyError("Set up Groq first."); await pump(P); }
+    P.onStep = null;
+    const bad = [];
+    for (let i = 0; i < total; i++) if (!P.segs[i] || P.segs[i].text == null) bad.push(i);
+    if (bad.length > total / 4) { diag("Background transcript incomplete (" + (total - bad.length) + "/" + total + "), re-listening to the whole recording"); return null; }
+    for (const i of bad) {
+      const before = P.segs[i - 1], at = P.segs[i] ? P.segs[i].offset : before ? before.offset + 120 : 0;
+      P.segs[i] = { offset: at, text: "[" + stamp(at) + "] (About 2 minutes here couldn't be transcribed. The audio is in the Record tab.)" };
+      if (i < P.noted) P.noted = 0;
+      warnJob(job, "About 2 minutes from " + stamp(at) + " couldn't be transcribed");
+    }
     (P.ctx.warnings || []).forEach(w => warnJob(job, w));
-    job.engine = P.ctx.engine;
-    const text = preText(job.preId);
-    delete pre[job.preId];
-    return text;
+    job.engine = P.ctx.engine; job.heardBy = P.ctx.heardBy || [];
+    job.preNotes = P.noted ? P.notes : null;
+    job.preTail = P.noted ? textOf(P.segs.slice(P.noted)) : "";
+    return textOf(P.segs);
   }
 
   // ---------- Live progress ----------
@@ -1205,7 +1480,7 @@
     const span = (job.stepTo || 99) - (job.stepFrom || 0);
     const p = (job.stepFrom || 0) + span * 0.95 * (1 - Math.exp(-t / (job.stepSec || 20)));
     job.progress = Math.min(99, Math.max(job.progress || 0, p));
-    job.stuck = t > Math.max(150, (job.stepSec || 20) * 6);
+    job.stuck = net.ok && !waitNote && t > Math.max(300, (job.stepSec || 20) * 8);
     if (state.openId === job.id) renderDetail();
     renderList();
   }
@@ -1242,6 +1517,7 @@
     // Notes per 5-minute part would miss the later parts, so the minutes are
     // written from the joined transcript instead.
     job.parts = (job.parts || []).map(p => ({ ...p, notes: undefined }));
+    job.preNotes = null; job.preTail = "";
   }
   async function childDone(job) {
     job.status = "done"; job.progress = 100; job.stage = "";
@@ -1261,7 +1537,8 @@
     }
     if (!getKey()) return openSetup();
     running = job.id;
-    job.status = "working"; job.error = ""; job.oaWarned = false; job.tyWarned = false;
+    keepAwake(true);
+    job.status = "working"; job.error = "";
     job.workStart = Date.now(); job.progress = 0; job.stuck = false; job.warnings = [];
     setStep(job, "Getting ready", 0, 3, 3);
     job.reportFrom = null;
@@ -1269,12 +1546,13 @@
     const t0 = Date.now();
     let stepsDone = 0;
     try {
-      if (job.preId && !job.transcriptComplete && pre[job.preId]) {
-        setStep(job, "Finishing the last minute", 3, 80, 25);
+      if (job.preId && !job.transcriptComplete) {
+        setStep(job, "Finishing the last minutes", 3, 80, 25);
         const text = await takePre(job);
         if (text && text.trim()) {
           job.transcript = text; job.transcriptComplete = true; job.source = "pre"; job.reportFrom = 80;
           await saveJob(job);
+          dropPieces(job.preId);
         }
       }
       if (job.transcriptComplete) {
@@ -1282,7 +1560,7 @@
         if (job.ownTranscript == null) job.ownTranscript = job.transcript;
         composeSeries(job);
         job.stage = "minutes"; job.reportFrom = job.reportFrom || 5; render();
-        job.minutes = await writeMinutes(job);
+        job.minutes = await writeMinutes(job); job.pasted = false;
         job.status = "done"; job.progress = 100; job.stage = "";
         await saveJob(job);
         showResult(job);
@@ -1305,10 +1583,8 @@
         job.parts[i] = job.parts[i] || {};
         const tag = n > 1 ? "Part " + (i + 1) + " of " + n + " · " : "";
         if (job.parts[i].text == null) {
-          setStep(job, tag + (getOpenAIKey() && !job.oaWarned ? "Listening (OpenAI)" : getTyphoonKey() ? "Listening (Whisper + Typhoon)" : "Listening (Whisper)"), pr(i, 0), pr(i, 0.6), 30);
+          setStep(job, tag + (getOpenAIKey() && oa.rest < Date.now() ? "Listening (OpenAI)" : "Listening (Whisper)"), pr(i, 0), pr(i, 0.6), 30);
           const p = split.part(i);
-          // OpenAI first if the user turned it on; Groq Whisper (+Typhoon) otherwise
-          // or if OpenAI fails.
           await listenPart(job, p, job.parts[i], tag, pr(i, 0.6), pr(i, long ? 0.85 : 1));
           stepsDone++;
           job.heard = stamp(Math.min(job.duration || Infinity, (i + 1) * PART_SECONDS));
@@ -1318,7 +1594,7 @@
         job.transcript = job.parts.map(x => x.text || "").filter(Boolean).join("\n");
         if (long && job.parts[i].notes == null) {
           setStep(job, tag + "Taking notes", pr(i, 0.85), pr(i, 1), 12);
-          job.parts[i].notes = job.parts[i].text ? await chat(PART_PROMPT, "Part " + (i + 1) + " of " + n + ":\n" + job.parts[i].text, 700) : "";
+          job.parts[i].notes = job.parts[i].text ? await think("notes", PART_PROMPT, "Part " + (i + 1) + " of " + n + ":\n" + job.parts[i].text, 800, "low") : "";
           stepsDone++;
         }
         tick();
@@ -1328,6 +1604,7 @@
       }
       if (!job.transcript.trim()) throw new Error("No speech was found in this recording.");
       job.transcriptComplete = true;
+      if (job.preId) dropPieces(job.preId);
       job.reportFrom = 88;
       if (job.parentId) return await childDone(job);
       job.ownTranscript = job.transcript; job.ownParts = null;
@@ -1346,12 +1623,25 @@
       if (e instanceof KeyError) openSetup(job.error);
     } finally {
       running = null;
-      render();
+      waitNote = "";
+      if (job.status === "done") job.autoRuns = 0;
+      keepAwake(false);
+      render(); renderNet();
       // Start the next recording that was waiting its turn.
       const next = state.jobs.find(j => j.status === "queued" && !j.minutes);
       if (next && getKey()) setTimeout(() => processJob(next), 0);
     }
   }
+
+  // Keep the screen on while MIA works after Stop: a locked iPhone pauses it.
+  let awake = null;
+  async function keepAwake(on) {
+    try {
+      if (!on) { const w = awake; awake = null; if (w) await w.release(); return; }
+      if (!awake && navigator.wakeLock && document.visibilityState === "visible") { awake = await navigator.wakeLock.request("screen"); if (!running) keepAwake(false); }
+    } catch {}
+  }
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && running) { awake = null; keepAwake(true); } });
 
   // ---------- Groq setup sheet ----------
   function renderService() {
@@ -1361,7 +1651,7 @@
     $("svcButton").textContent = ok ? "Change key" : "Set up";
     for (const g of document.querySelectorAll("[data-settings]")) g.classList.toggle("dot", !ok);
     $("keyRemove").classList.toggle("hidden", !ok);
-    renderStatus();
+    renderStatus(); renderNet();
   }
   // Settings: one plain status line per service (green = done).
   function setStatusRow(id, ok, text, need) {
@@ -1371,11 +1661,10 @@
   }
   function renderStatus() {
     setStatusRow("stGroq", !!getKey(), getKey() ? "✓ Connected" : "Not set up", true);
-    setStatusRow("stTy", !!getTyphoonKey(), getTyphoonKey() ? "✓ Connected" : "Not connected", false);
   }
   function openSetup(msg) {
     $("keyInput").value = "";
-    $("keyMsg").textContent = typeof msg === "string" ? msg : getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "";
+    $("keyMsg").textContent = typeof msg === "string" ? msg : getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "No key is saved here yet. Your recordings are safe on this iPhone.";
     const d = $("groqDialog");
     if (!d.open) d.showModal();
   }
@@ -1392,20 +1681,21 @@
       if (r.status === 401) { $("keyMsg").textContent = "Groq didn't accept this key. Copy it again."; return; }
       if (r.status === 403) problem = BLOCKED_MSG;
     } catch (e) {
-      problem = "Key saved, but Groq can't be reached on this network. Turn off Wi-Fi, use mobile data, then try again.";
+      problem = "Key saved. " + NET_MSG;
       diag(why(e, "Groq key check"));
     } finally { clearTimeout(timer); }
     if (!setKey(k)) {
       diag("Groq key could not be saved in this browser");
-      $("keyMsg").textContent = "This browser didn't save the key. Turn off Private Browsing, or open MIA from its Home Screen icon."; return;
+      problem = problem || "This browser didn't save the key, so MIA may ask again after you close it. Turn off Private Browsing, or open MIA from its Home Screen icon.";
     }
     $("groqDialog").close();
+    if (problem.includes(NET_MSG) || problem === BLOCKED_MSG) setNet(false, problem === BLOCKED_MSG ? BLOCKED_MSG : NET_MSG); else if (!net.ok) setNet(true);
     renderService(); render();
-    if (problem) { toast(problem); return; }
-    toast("Groq connected");
+    toast(problem || "Groq connected");
     refreshModels(true);
+    for (const P of Object.values(pre)) pump(P).catch(() => {});
     const waiting = state.jobs.find(j => j.id === state.openId && !j.minutes);
-    if (waiting) processJob(waiting);
+    if (waiting) processJob(waiting); else autoContinue();
   }
 
   function render() { renderList(); renderDetail(); renderTracker(); renderService(); }
@@ -1431,7 +1721,8 @@
     opts = opts || {};
     if (!blob || !blob.size) return;
     if (blob.size > MAX_AUDIO_BYTES) return toast("This file is too large (over 500 MB).");
-    if (!state.db) { try { state.db = await openDb(); state.jobs = await loadJobs(); } catch { return toast("Storage isn't available in this browser."); } }
+    await ready;
+    if (!state.db) return toast("Storage isn't available in this browser.");
     const existing = opts.recordId && state.jobs.find(j => j.recordId === opts.recordId);
     // A later part of the same session (after a call or lock): one report.
     const parent = !existing && opts.series && state.jobs.find(j => !j.parentId && j.recordId === opts.series);
@@ -1442,7 +1733,8 @@
         name: name || "Meeting " + fmtDate(Date.now()), createdAt: Date.now(), lang: state.lang, outLang: state.out,
         recordId: opts.recordId || null,
         marks: opts.marks || [],
-        audio: blob, audioType: blob.type, size: blob.size,
+        // The Record tab already keeps this audio: no second copy (see ensureAudio).
+        ...(opts.recordId ? {} : { audio: blob }), audioType: blob.type, size: blob.size,
         duration: opts.duration || await audioDuration(blob),
         status: "queued", progress: 0, transcript: "", minutes: "", parts: [], ...liveFields(opts)
       };
@@ -1580,7 +1872,7 @@
     if (!text) text = window.prompt("Paste the report from ChatGPT or Claude here:") || "";
     if (!text.trim()) return;
     if (job.minutes && !job.minutesMia) job.minutesMia = job.minutes;   // keep MIA's own version
-    job.minutes = takeType(job, text.trim());
+    job.minutes = takeType(job, text.trim()); job.pasted = true;
     await saveJob(job);
     toast("Minutes added");
     render();
@@ -1605,7 +1897,19 @@
     window.scrollTo({ top: 0 });
   }
 
+  // Unfinished work goes on by itself when MIA is opened again (up to 3 times
+  // per job, so one bad job can't loop).
+  function autoContinue() {
+    if (!getKey() || running) return;
+    for (const j of state.jobs) if (j.status === "paused" && !j.minutes && Date.now() - j.createdAt < 3 * 86400000 && (j.autoRuns || 0) < 3) { j.status = "queued"; j.autoRuns = (j.autoRuns || 0) + 1; }
+    const next = state.jobs.find(j => j.status === "queued" && !j.minutes);
+    if (next) processJob(next);
+  }
+  let isReady;
+  const ready = new Promise(ok => { isReady = ok; });
+
   async function init() {
+    $("netSetup").addEventListener("click", () => openSetup());
     renderModels(); refreshModels();
     $("navRecord").addEventListener("click", () => showView("record"));
     $("navAgent").addEventListener("click", () => showView("agent"));
@@ -1659,8 +1963,9 @@
     $("oaSave").addEventListener("click", () => {
       const v = $("oaKey").value.trim();
       try { if (v) localStorage.setItem(OPENAI_KEY, v); else localStorage.removeItem(OPENAI_KEY); } catch {}
-      $("oaKey").value = ""; oaState(); $("oaEdit").classList.add("hidden"); $("oaToggle").setAttribute("aria-expanded", "false"); refreshModels(true); renderModels();
-      toast(v ? "OpenAI on. New recordings use it (paid, about 10 THB per hour)." : "OpenAI off. Free engines only.");
+      oa.rest = 0; oa.why = "";
+      $("oaKey").value = ""; oaState(); renderNet(); $("oaEdit").classList.add("hidden"); $("oaToggle").setAttribute("aria-expanded", "false"); refreshModels(true); renderModels();
+      toast(v ? "OpenAI on. It now transcribes new recordings (paid, about 10 THB per hour)." : "OpenAI off. Groq's Whisper transcribes.");
     });
     // Checks, from this browser, whether OpenAI answers: first the key, then
     // a 1-second silent clip (costs well under 1 satang).
@@ -1676,31 +1981,26 @@
         const r = await step("Key check", () => fetch(OPENAI + "/models", { headers: { Authorization: "Bearer " + getOpenAIKey() } }));
         if (r.status === 401) throw new Error("Key check: OpenAI didn't accept the key");
         if (!r.ok) { const d = await r.json().catch(() => ({})); throw new Error("Key check: HTTP " + r.status + " " + ((d.error && d.error.message) || "")); }
-        await step("Listening test", () => openaiFile(wav(new Float32Array(16000), 16000)));
+        try { await openaiFile(wav(new Float32Array(16000), 16000)); }
+        catch (e) {
+          if (e.message === NO_CREDIT) throw new Error("The connection and the key work, but " + NO_CREDIT + ".");
+          if (e instanceof TypeError) throw new Error("This iPhone reaches OpenAI and the key works, but sending audio was blocked (" + e.message + "). MIA uses Groq's Whisper instead.");
+          throw new Error("Listening test: " + e.message);
+        }
+        oa.rest = 0; oa.why = ""; renderNet();
         note.textContent = "✓ OpenAI answered from this iPhone. Key and listening both work.";
       } catch (e) {
         note.textContent = "✗ " + e.message;
       }
       diag("OpenAI test: " + note.textContent);
     });
-    const tyState = () => {
-      $("tyState").textContent = getTyphoonKey() ? "✓ Connected" : "Not connected";
-      $("tyToggle").textContent = getTyphoonKey() ? "Change key" : "Connect";
-    };
     // Each "Change key" / "Set up" opens the edit box inside its own row.
-    for (const [btn, box] of [["tyToggle", "tyEdit"], ["gdToggle", "gdEdit"], ["oaToggle", "oaEdit"]]) {
+    for (const [btn, box] of [["gdToggle", "gdEdit"], ["oaToggle", "oaEdit"]]) {
       $(btn).addEventListener("click", () => {
         const open = $(box).classList.toggle("hidden") === false;
         $(btn).setAttribute("aria-expanded", String(open));
       });
     }
-    tyState();
-    $("tySave").addEventListener("click", () => {
-      const v = $("tyKey").value.trim();
-      try { if (v) localStorage.setItem(TYPHOON_KEY, v); else localStorage.removeItem(TYPHOON_KEY); } catch {}
-      $("tyKey").value = ""; tyState(); renderStatus(); $("tyEdit").classList.add("hidden"); refreshModels(true);
-      toast(v ? "Typhoon connected. New recordings use both engines." : "Typhoon turned off");
-    });
     try { $("agentTerms").value = localStorage.getItem("mia-terms") || ""; } catch {}
     $("agentTerms").addEventListener("change", e => { try { localStorage.setItem("mia-terms", e.target.value.trim()); } catch {} });
     $("agentJobs").addEventListener("click", e => {
@@ -1715,7 +2015,7 @@
       const job = state.jobs.find(j => j.id === state.openId);
       if (!job || job.status === "working" || !hasAudio(job)) return;
       job.liveTranscript = job.liveTranscript || job.transcript;
-      job.source = "audio"; job.status = "queued"; job.progress = 0; job.transcript = ""; job.transcriptComplete = false; job.parts = []; job.minutes = "";
+      job.source = "audio"; job.status = "queued"; job.progress = 0; job.transcript = ""; job.transcriptComplete = false; job.parts = []; job.preNotes = null; job.preTail = ""; job.heardBy = []; job.engine = ""; job.minutes = "";
       state.tab = "transcript";
       await saveJob(job); render();
       processJob(job);
@@ -1796,6 +2096,7 @@
     try { view = localStorage.getItem("mia-view") || "record"; } catch {}
     showView(view === "agent" ? "agent" : "record");
 
+    await restoreKey();
     try {
       state.db = await openDb();
       state.jobs = await loadJobs();
@@ -1804,14 +2105,17 @@
       let retry = ""; try { retry = sessionStorage.getItem("mia-retry") || ""; sessionStorage.removeItem("mia-retry"); } catch {}
       const rj = retry && state.jobs.find(j => j.id === retry);
       if (rj && TRANSCRIBER.ready) { state.openId = rj.id; setTimeout(() => processJob(rj), 300); }
+      else setTimeout(autoContinue, 300);
+      sweepPieces();
     } catch {
       toast("Storage isn't available in this browser.");
     }
+    isReady();
     render();
   }
 
   // Small hook for tests and screenshots.
-  window.MIAAgent = { saveJob, toast, diag, preSegment, preReady, openaiKey: getOpenAIKey, typhoonKey: getTyphoonKey, busy: () => !!running, state, render, renderMinutes, renderTranscript, transcriber: TRANSCRIBER, addAudio, showView };
+  window.MIAAgent = { saveJob, toast, diag, preSegment, pieceCount, checkNet: () => { renderNet(); probe(); }, renderNet, audioOf: ensureAudio, preReady, openaiKey: getOpenAIKey, busy: () => !!running, state, render, renderMinutes, renderTranscript, transcriber: TRANSCRIBER, addAudio, showView };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();

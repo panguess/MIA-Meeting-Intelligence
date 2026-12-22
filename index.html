@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; media-src 'self' blob:; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://api.groq.com https://api.opentyphoon.ai https://api.openai.com https://accounts.google.com/gsi/ https://www.googleapis.com; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' https://accounts.google.com/gsi/client; style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style; img-src 'self' data:; media-src 'self' blob:; frame-src https://accounts.google.com/gsi/; connect-src 'self' https://api.groq.com https://api.openai.com https://accounts.google.com/gsi/ https://www.googleapis.com; worker-src 'self'; object-src 'none'; base-uri 'self'; form-action 'none'">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
   <meta name="theme-color" content="#fff6ec">
   <meta name="color-scheme" content="light">
@@ -272,7 +272,7 @@
     .step-dot{width:32px;height:32px;border-radius:50%;border:var(--line);display:grid;place-items:center;flex:none;font-size:13px;font-weight:800;background:var(--cream)}
     .steps li.done .step-dot{background:var(--mint)}
     .steps li.now .step-dot{background:var(--coral);color:#fff}
-    .live{background:#fffdf9;border:2px dashed var(--ink);border-radius:20px;padding:12px 14px;font-size:14px;line-height:1.6;margin-bottom:14px}
+    div.live{background:#fffdf9;border:2px dashed var(--ink);border-radius:20px;padding:12px 14px;font-size:14px;line-height:1.6;margin-bottom:14px}
     .live b{display:flex;align-items:center;gap:6px;font-size:12px;margin-bottom:4px}
     .live b::before{content:"";width:8px;height:8px;border-radius:50%;background:var(--coral);animation:pulse 1.4s infinite}
     .search{display:flex;align-items:center;gap:8px;background:#fff;border:var(--line);border-radius:16px;padding:0 12px;min-height:46px;margin-bottom:12px}
@@ -447,15 +447,18 @@
     .q-time{font-size:15px;font-weight:700;color:rgba(255,255,255,.18);font-variant-numeric:tabular-nums}
     .q-hint{position:absolute;bottom:calc(28px + env(safe-area-inset-bottom));font-size:12px;font-weight:700;color:rgba(255,255,255,.14)}
     body.quiet-on{overflow:hidden}
+    .net-bar{display:flex;gap:10px;align-items:center;background:var(--sun);border:var(--line);border-radius:20px;padding:12px 14px;margin:6px 0 4px;font-size:14px;font-weight:700;line-height:1.45}
+    .net-bar.hidden{display:none}.net-bar span{flex:1}
     #dimButton{display:block;margin:2px auto 0;color:#fff}
   </style>
 </head>
 <body>
 <main>
+ <div class="net-bar hidden" id="netBar" role="status"><span id="netText"></span><button class="row-btn hidden" id="netSetup" type="button">Connect</button></div>
  <div class="view-record">
   <header class="top">
     <div class="avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Record</h1><p class="ver">MIA v0.21.1</p></div>
+    <div class="top-text"><h1>Record</h1><p class="ver">MIA v0.22.0</p></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
   </header>
 
@@ -530,7 +533,7 @@
   <div id="agentHome">
    <header class="top">
     <div class="avatar agent-avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Agent</h1><p class="ver">MIA v0.21.1</p></div>
+    <div class="top-text"><h1>Agent</h1><p class="ver">MIA v0.22.0</p></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
    </header>
 
@@ -623,8 +626,9 @@
       </div>
       <div class="m-stats" id="mStats"><div class="sun"><b id="statDecisions">0</b><span>Decisions</span></div><div class="lilac"><b id="statActions">0</b><span>Actions</span></div><div class="peach"><b id="statRisks">0</b><span>Risks</span></div></div>
       <div class="paper minutes" id="minutesBody"></div>
+      <p class="improve-note" id="madeBy"></p>
       <button class="btn improve-btn hidden" id="improveBtn" type="button">Improve accuracy</button>
-      <p class="improve-note hidden" id="improveNote">This report came from the quick live text. Tap Improve accuracy to re-listen to the audio with Whisper + Typhoon and rewrite it (about 1 minute per 5 minutes of audio).</p>
+      <p class="improve-note hidden" id="improveNote">This report came from the quick live text. Tap Improve accuracy to re-listen to the audio with the accurate engines and rewrite it (about 1 minute per 5 minutes of audio).</p>
       <div class="export-row"><button class="btn" id="exportWord" type="button">Save as Word</button><button class="btn" id="exportPdf" type="button">Save as PDF</button></div>
       <details class="more-menu">
        <summary>More</summary>
@@ -664,23 +668,17 @@
    <div class="set-card">
     <div class="set-row st-row" id="stGroq"><span class="st-dot" aria-hidden="true"></span><span class="set-label"><strong>Groq</strong><small>Speech &amp; reports · free · needed</small><b class="st-val">…</b></span>
      <button class="row-btn" id="svcButton" type="button">Set up</button></div>
-    <div class="set-row col"><div class="set-row-in st-row" id="stTy"><span class="st-dot" aria-hidden="true"></span><span class="set-label"><strong>Typhoon</strong><small>Thai accuracy boost · free · recommended</small><b class="st-val">…</b></span>
-     <button class="row-btn" id="tyToggle" type="button" aria-expanded="false" aria-controls="tyEdit">Connect</button></div>
-     <div class="row-edit hidden" id="tyEdit">
-      <div class="key-row"><input id="tyKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste Typhoon key"><button id="tySave" type="button">Save</button></div>
-      <a class="row-link" href="https://playground.opentyphoon.ai/api-key" target="_blank" rel="noopener noreferrer">Get a free Typhoon key</a>
-     </div></div>
-    <div class="set-row col"><div class="set-row-in st-row" id="stOa"><span class="st-dot" aria-hidden="true"></span><span class="set-label"><strong>OpenAI</strong><small>Compare ears · paid, about 10 THB per hour · optional</small><b class="st-val" id="oaState">Off</b></span>
+    <div class="set-row col"><div class="set-row-in st-row" id="stOa"><span class="st-dot" aria-hidden="true"></span><span class="set-label"><strong>OpenAI</strong><small>Main transcriber once a key is saved · paid, about 10 THB per hour</small><b class="st-val" id="oaState">Off</b></span>
      <button class="row-btn" id="oaToggle" type="button" aria-expanded="false" aria-controls="oaEdit">Add key</button></div>
      <div class="row-edit hidden" id="oaEdit">
       <div class="key-row"><input id="oaKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste OpenAI key (sk-…)"><button id="oaSave" type="button">Save</button></div>
       <div class="row-actions"><button class="row-btn" id="oaTest" type="button">Test OpenAI</button></div>
       <p class="row-note" id="oaTestNote"></p>
       <label class="row-check hidden" id="oaBrainRow"><input type="checkbox" id="oaBrain"> Also let OpenAI write the reports · about 3-5 THB each</label>
-      <p class="row-note">MIA works fully for free without this. To turn it off, clear the box and tap Save.</p>
+      <p class="row-note">Without it, or if it doesn't answer, Groq's free Whisper transcribes. To turn it off, clear the box and tap Save.</p>
      </div></div>
    </div>
-   <p class="set-note">Green means ready. Groq is the only one you need.</p>
+   <p class="set-note">Green means ready. Groq is needed because it writes the reports.</p>
 
    <h3 class="set-h">Report</h3>
    <div class="set-card">
@@ -716,7 +714,7 @@
      </div></div>
     <div class="set-row"><span class="set-label"><small id="storeNote">Storage on this iPhone</small></span></div>
    </div>
-   <span class="hidden"><span id="svcState"></span><b id="tyState"></b><b id="gdState"></b></span>
+   <span class="hidden"><span id="svcState"></span><b id="gdState"></b></span>
 
    <h3 class="set-h">Help</h3>
   <details class="limits">
@@ -746,9 +744,9 @@
    <span class="hidden" id="svcCard"></span><button class="hidden" id="svcLink" type="button" tabindex="-1" aria-hidden="true"></button>
    <p class="set-note small" id="modelNote"></p>
   <div class="foot">
-    <p data-i18n="privacy">Recordings are saved on this iPhone. If you connect Groq in the Agent tab, the audio is sent to Groq to make the transcript and minutes. MIA never deletes recordings on its own.</p>
+    <p data-i18n="privacy">Recordings are saved on this iPhone. The audio is sent to OpenAI (if you added a key) or Groq to make the transcript, and the text to Groq to write the minutes. MIA never deletes recordings on its own.</p>
     <p data-i18n="installHint">Tip: in Safari, tap Share → Add to Home Screen to open MIA like an app.</p>
-    <p>MIA prototype · v0.21.1</p>
+    <p>MIA prototype · v0.22.0</p>
   </div>
    </div>
   </dialog>

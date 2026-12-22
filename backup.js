@@ -126,7 +126,7 @@
   }
   function needsBackup(j) {
     if (j.status !== "done") return false;
-    return j.backupSig !== sig(j) || (audioOn() && j.audio && !j.driveAudioId);
+    return j.backupSig !== sig(j) || (audioOn() && (j.audio || j.recordId) && !j.driveAudioId && !j.audioGone);
   }
   let busy = false;
   async function backupAll(fromTap) {
@@ -142,7 +142,11 @@
     let done = 0;
     try {
       for (const j of jobs) {
-        if (audioOn() && j.audio && !j.driveAudioId) j.driveAudioId = await putAudio("MIA-" + j.id + ".audio", j.audio);
+        if (audioOn() && (j.audio || j.recordId) && !j.driveAudioId) {
+          // The audio is kept once, in the Record tab. Deleted there: back up the text only.
+          const audio = await A.audioOf(j).catch(() => null);
+          if (audio) j.driveAudioId = await putAudio("MIA-" + j.id + ".audio", audio); else j.audioGone = true;
+        }
         j.driveId = await putJson("MIA-" + j.id + ".json", snapshot(j), j.driveId);
         j.backupSig = sig(j);
         await A.saveJob(j);
