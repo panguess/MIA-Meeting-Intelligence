@@ -188,7 +188,7 @@ export const SCENARIOS = {
     story: "OpenAI doesn't accept audio from a web app",
     async play(p) {
       p.is.openaiNoCors = true;
-      await p.start(); await p.speak(6); await p.stop(); await p.report(90);
+      await p.start(); await p.speak(20); await p.stop(); await p.report(90);
       const [j] = await p.jobs(); p.checkWords(j.transcript, 20);
       p.check(has(await p.text("#jobWarn"), /Groq's Whisper/), "The report says Groq listened instead");
       p.is.openaiNoCors = false;
