@@ -95,7 +95,32 @@
 
   const getKey = () => { try { return localStorage.getItem(KEY_NAME) || ""; } catch { return ""; } };
   // True only if the key can be read back, so a failed save is never reported as "connected".
-  const setKey = k => { try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} return getKey() === k; };
+  const setKey = k => { try { k ? localStorage.setItem(KEY_NAME, k) : localStorage.removeItem(KEY_NAME); } catch {} keyCopy("readwrite", k); return getKey() === k; };
+  // A second copy of the key in IndexedDB (where the recordings are), still only
+  // on this iPhone: if iOS drops localStorage, the key is put back at launch.
+  function keyCopy(mode, k) {
+    return new Promise(ok => {
+      try {
+        const req = indexedDB.open("mia-key", 1);
+        req.onupgradeneeded = () => req.result.createObjectStore("key");
+        req.onerror = () => ok("");
+        req.onsuccess = () => {
+          const db = req.result, end = v => { db.close(); ok(v); };
+          try {
+            const t = db.transaction("key", mode), st = t.objectStore("key");
+            const q = mode === "readonly" ? st.get("groq") : k ? st.put(k, "groq") : st.delete("groq");
+            t.oncomplete = () => end(mode === "readonly" ? q.result || "" : "");
+            t.onerror = t.onabort = () => end("");
+          } catch { end(""); }
+        };
+      } catch { ok(""); }
+    });
+  }
+  async function restoreKey() {
+    if (getKey()) return void keyCopy("readwrite", getKey());
+    const k = await keyCopy("readonly");
+    if (k && !getKey() && setKey(k)) diag("Groq key restored from the second copy");
+  }
   const getTerms = () => { try { return (localStorage.getItem("mia-terms") || "").trim(); } catch { return ""; } };
   const TRANSCRIBER = { get ready() { return !!getKey(); }, name: "Groq" };
 
@@ -1375,7 +1400,7 @@
   }
   function openSetup(msg) {
     $("keyInput").value = "";
-    $("keyMsg").textContent = typeof msg === "string" ? msg : getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "";
+    $("keyMsg").textContent = typeof msg === "string" ? msg : getKey() ? "A key is saved on this iPhone. Paste a new one to replace it." : "No key is saved here yet. Your recordings are safe on this iPhone.";
     const d = $("groqDialog");
     if (!d.open) d.showModal();
   }
@@ -1796,6 +1821,7 @@
     try { view = localStorage.getItem("mia-view") || "record"; } catch {}
     showView(view === "agent" ? "agent" : "record");
 
+    await restoreKey();
     try {
       state.db = await openDb();
       state.jobs = await loadJobs();
