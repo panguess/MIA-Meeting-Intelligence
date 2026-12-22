@@ -32,7 +32,7 @@
       heroLive: "I'm listening · keep MIA open",
       heroPaused: "Paused · tap Continue to go on",
       heroResume: "Tap Resume to keep going",
-      privacy: "Recordings are saved on this iPhone. If you connect Groq in the Agent tab, the audio is sent to Groq to make the transcript and minutes. MIA never deletes recordings on its own.",
+      privacy: "Recordings are saved on this iPhone. The audio is sent to OpenAI (if you added a key) or Groq to make the transcript, and the text to Groq to write the minutes. MIA never deletes recordings on its own.",
       micDenied: "MIA can't use the microphone. Tap Allow when iPhone asks. If you tapped Don't Allow before, go to Settings → Apps → Safari → Microphone, choose Ask or Allow, then try again.",
       micUnsupported: "This browser can't record audio here. Open MIA in Safari on iPhone (iOS 15 or later).",
       recordingStarted: "Recording",
@@ -279,11 +279,9 @@
     return (await dbRequest("readonly", store => store.index("recordingId").getAll(recordingId), CHUNK_STORE)) || [];
   }
 
+  // One range delete: a 1-hour recording has 3,600 chunks, one by one is slow.
   async function deleteSessionData(recordingId) {
-    const rows = await getChunks(recordingId);
-    for (const row of rows) {
-      await dbRequest("readwrite", store => store.delete([recordingId, row.index]), CHUNK_STORE);
-    }
+    await dbRequest("readwrite", store => store.delete(IDBKeyRange.bound([recordingId, 0], [recordingId, Infinity])), CHUNK_STORE);
     await dbRequest("readwrite", store => store.delete(recordingId), SESSION_STORE);
   }
 
@@ -310,6 +308,13 @@
           incomplete: true,
           live: liveTake(session.id)
         });
+        // The pieces transcribed so far were saved too: finish the report by itself.
+        const id = session.id, title = session.title || "MIA";
+        agentReady().then(async A => {
+          if (!A) return;
+          const preCount = await A.pieceCount(id);
+          await A.addAudio(blob, title, { recordId: id, duration: rows.length, stay: true, series: session.series, gapSec: session.gapSec, pre: preCount ? id : null, preCount });
+        }).catch(error => diagApp("Recovered recording wasn't handed over: " + (error?.message || error)));
         session.endedAt = session.startedAt + rows.length * 1000;
         if (!latest || session.startedAt > latest.startedAt) latest = session;
       }
@@ -322,6 +327,12 @@
       const endedAt = latest.endedAt || latest.startedAt;
       if (Date.now() - endedAt < AUTO_RESUME_MS) scheduleAutoResume(state.resume, endedAt);
     }
+  }
+
+  // agent.js loads after this file.
+  async function agentReady() {
+    for (let i = 0; i < 50 && !window.MIAAgent; i++) await new Promise(ok => setTimeout(ok, 100));
+    return window.MIAAgent;
   }
 
   function nextPart(session) {
@@ -674,7 +685,6 @@
 
         try {
           await saveRecording(record);
-          await deleteSessionData(recordingId);
           // Hand the recording to the Agent so the transcript and minutes start by
           // themselves. If iOS stopped it (call, lock), the user can still Resume;
           // the Agent then gets this first part only when they tap Minutes.
@@ -697,6 +707,7 @@
             else showWarning(t("interruption"));
             handOff();
           }
+          deleteSessionData(recordingId).catch(error => diagApp("Clean-up after Stop failed: " + (error?.message || error)));
         } catch (error) {
           setStatus(t("ready"), false);
           showWarning(t("storageFailed") + " " + (error?.message || ""));
@@ -709,6 +720,8 @@
       liveRender();
       setStatus(t("recordingStarted"), true);
       startTimer();
+      window.MIAAgent?.checkNet?.();   // tells the user now, not after the meeting, if Groq is blocked
+      checkSpace();
       await acquireWakeLock();
     } catch (error) {
       stopTracks();
@@ -721,6 +734,14 @@
         showWarning((error?.message || t("micUnsupported")));
       }
     }
+  }
+
+  // One hour needs about 100 MB. Warn while there is still time to free some.
+  async function checkSpace() {
+    try {
+      const { quota, usage } = await navigator.storage.estimate();
+      if (quota && quota - usage < 250 * 1024 * 1024) showWarning("Little storage is left on this iPhone (" + humanBytes(Math.max(0, quota - usage)) + "). A long recording may not fit. Free some space or delete old recordings.");
+    } catch {}
   }
 
   // ---------- Live text (like phone dictation) ----------
@@ -745,15 +766,20 @@
   }
   // ---------- Segments: transcribe while recording ----------
   // A second recorder on the same microphone closes a small file every
-  // minute and hands it to the Agent, which transcribes it right away with
-  // Whisper + Typhoon. At Stop only the last piece is left, so the report comes
+  // 2 minutes (Groq's free plan allows 100 requests a day) and hands it to the Agent, which transcribes it right away with
+  // the same engines as below. At Stop only the last piece is left, so the report comes
   // quickly and from the accurate engines. The main recording is untouched.
-  const SEG_SECONDS = (() => { try { return Number(localStorage.getItem("mia-seg-seconds")) || 60; } catch { return 60; } })();
+  const SEG_SECONDS = (() => { try { return Number(localStorage.getItem("mia-seg-seconds")) || 120; } catch { return 120; } })();
   const seg = { rec: null, idx: 0, delivered: 0, startAt: 0, timer: null, rid: null, mime: "", off: false, done: null, text: "" };
   function segOne() {
     const r = new MediaRecorder(state.stream, { mimeType: seg.mime, audioBitsPerSecond: 64000 });
     const parts = [], idx = seg.idx++, offset = seg.startAt, rid = seg.rid;
-    r.ondataavailable = e => { if (e.data && e.data.size) parts.push(e.data); };
+    let ticks = 0;
+    r.ondataavailable = e => {
+      if (e.data && e.data.size) parts.push(e.data);
+      // Every 10 s the unfinished piece is saved too, in case iOS closes MIA.
+      if (++ticks % 10 === 0 && r.state !== "inactive") window.MIAAgent?.preSegment?.(rid, idx, new Blob(parts, { type: r.mimeType || seg.mime }), offset, true);
+    };
     r.onstop = () => {
       const blob = new Blob(parts, { type: r.mimeType || seg.mime });
       if (blob.size && window.MIAAgent && window.MIAAgent.preSegment) window.MIAAgent.preSegment(rid, idx, blob, offset);
@@ -772,7 +798,7 @@
     seg.timer = setInterval(() => {
       if (!state.recorder || state.recorder.state !== "recording" || !seg.rec) return;
       const now = elapsedSeconds();
-      // First piece after 45 s so text shows up early; then every minute.
+      // First piece after 45 s so text shows up early; then every 2 minutes.
       if (now - seg.startAt < (seg.idx === 1 ? Math.min(45, SEG_SECONDS) : SEG_SECONDS)) return;
       const old = seg.rec;
       seg.startAt = now;
@@ -842,7 +868,7 @@
     box.classList.toggle("hidden", !recording);
     const pre = (seg.text || "").split("\n").filter(Boolean).slice(-3).map(l => l.replace(/^\[[\d:]+\]\s*/, "")).join(" ");
     const last = live.lines.slice(-3).map(l => l.text).join(" ");
-    el("liveText").textContent = (pre || last).trim() || (seg.off ? "Recording… the transcript is made after Stop." : "Recording… the first lines appear after about 1 minute.");
+    el("liveText").textContent = (pre || last).trim() || (seg.off ? "Recording… the transcript is made after Stop." : "Recording… the first lines appear after about 1 minute, then every 2 minutes.");
   }
   function liveStart(id) {
     live.lines = []; live.interim = ""; live.failed = ""; live.id = id || null;
