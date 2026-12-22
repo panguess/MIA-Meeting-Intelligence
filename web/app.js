@@ -7,7 +7,6 @@
   const CHUNK_STORE = "recording_chunks";
   const SESSION_STORE = "recording_sessions";
   const RETENTION_DAYS = 90;
-  const MAX_RECORDING_BYTES = 1024 * 1024 * 1024; // 1 GiB guardrail; actual browser quota may be lower.
 
   // All interface text, in English. Keep strings short and plain.
   const translations = {
@@ -17,14 +16,11 @@
       timerCaption: "hours · minutes · seconds",
       ready: "Ready to record",
       recording: "Recording",
-      meetingTitle: "Meeting title",
       start: "Start recording",
       startNew: "Start a new recording",
       stop: "Stop & save",
       onlineTitle: "Online meeting?",
       onlineCopy: "Place your iPhone near the laptop speaker. MIA records the room sound; it doesn't connect to Teams.",
-      chooseFile: "Import a recording",
-      importCopy: "Recorded in Voice Memos or another app? Share → Save to Files, then pick it here. MIA makes the minutes.",
       library: "My recordings",
       empty: "No recordings yet",
       emptyHint: "Tap Start recording when your meeting begins.",
@@ -37,8 +33,6 @@
       micUnsupported: "This browser can't record audio here. Open MIA in Safari on iPhone (iOS 15 or later).",
       recordingStarted: "Recording",
       saved: "Saved on this iPhone",
-      imported: "Audio file imported",
-      importFailed: "Couldn't import the file",
       storageFailed: "Couldn't save the audio. Your iPhone storage may be full.",
       interruption: "MIA left the screen for a moment, so the recording may have a gap. Keep MIA open and don't lock the screen while recording.",
       trackMuted: "iOS paused the microphone (for example, a call or Siri). MIA stopped and saved what it had recorded.",
@@ -57,7 +51,6 @@
       renamePrompt: "Meeting title",
       renamed: "Renamed",
       meetingWord: "Meeting",
-      titlePlaceholder: "Meeting title (optional)",
       unpause: "Continue",
       paused: "Paused",
       resumePart: "part",
@@ -77,7 +70,6 @@
       incomplete: "MIA left the screen · check audio",
       importedType: "Imported",
       unknownDate: "Unknown date",
-      fileLarge: "This file is larger than the 1 GB limit.",
       noAudio: "No audio was found in this file.",
       noExport: "Couldn't export the recording",
       installHint: "Tip: in Safari, tap Share → Add to Home Screen to open MIA like an app.",
@@ -176,8 +168,6 @@
     el("stopButton").disabled = !recording;
     el("stopButton").classList.toggle("hidden", !recording);
     el("markButton").classList.toggle("hidden", !recording);
-    el("importButton").disabled = recording;
-    el("meetingTitle").disabled = recording;
     const pauseButton = el("pauseButton");
     const canPause = recording && typeof state.recorder?.pause === "function";
     pauseButton.classList.toggle("hidden", !canPause);
@@ -216,7 +206,6 @@
       const key = node.getAttribute("data-i18n");
       node.textContent = t(key);
     });
-    el("meetingTitle").placeholder = t("titlePlaceholder");
     if (!state.recorder && !state.resume) setStatus(t("ready"), false);
     if (state.resume) el("resumeButton").querySelector(".label").textContent = resumeLabel(state.resume.part);
     renderRecordings();
@@ -584,7 +573,7 @@
       liveStart(state.recordingId);
       if (gapNote) { live.lines.push({ at: 0, text: gapNote }); liveSave(); liveRender(); }
 
-      const baseTitle = (continuing ? continuing.baseTitle : (el("meetingTitle").value || "").trim())
+      const baseTitle = (continuing && continuing.baseTitle)
         || t("meetingWord") + " " + formatDate(state.startedAt);
       const part = continuing ? continuing.part : 1;
       const title = part > 1
@@ -1048,39 +1037,6 @@
     return "webm";
   }
 
-  async function importFile(file) {
-    if (!file) return;
-    clearWarning();
-    if (file.size > MAX_RECORDING_BYTES) {
-      showWarning(t("fileLarge"));
-      return;
-    }
-    if (!file.type.startsWith("audio/") && !/\.(m4a|mp3|wav|aac|caf|mp4|ogg|webm)$/i.test(file.name)) {
-      showWarning(t("noAudio"));
-      return;
-    }
-    try {
-      const blob = new Blob([await file.arrayBuffer()], { type: file.type || "application/octet-stream" });
-      const id = crypto.randomUUID();
-      await saveRecording({
-        id,
-        title: file.name,
-        fileName: file.name,
-        origin: "imported",
-        createdAt: Date.now(),
-        durationSeconds: 0,
-        mimeType: blob.type,
-        blob,
-        size: blob.size
-      });
-      setStatus(t("imported"), false);
-      // Straight to the Agent: transcript and minutes start by themselves.
-      await window.MIAAgent?.addAudio(blob, file.name.replace(/\.[a-z0-9]+$/i, ""), { recordId: id });
-    } catch (error) {
-      showWarning(t("importFailed") + ": " + (error?.message || ""));
-    }
-  }
-
   async function getRecord(id) {
     return dbRequest("readonly", store => store.get(id));
   }
@@ -1215,6 +1171,7 @@
       if (!title || title === record.title) return;
       record.title = title;
       await saveRecording(record);
+      await window.MIAAgent?.renameJob(record.id, title);
       if (!state.recorder) setStatus(t("renamed"), false);
     } catch (error) {
       showWarning(error?.message || t("storageFailed"));
@@ -1506,11 +1463,6 @@
     el("stopButton").addEventListener("click", stopRecording);
     el("markButton").addEventListener("click", markMoment);
     el("pauseButton").addEventListener("click", togglePause);
-    el("importButton").addEventListener("click", () => el("fileInput").click());
-    el("fileInput").addEventListener("change", async event => {
-      await importFile(event.target.files?.[0]);
-      event.target.value = "";
-    });
     el("transcriptInput").addEventListener("change", async event => {
       await attachTranscript(event.target.files?.[0]);
       event.target.value = "";
@@ -1548,7 +1500,6 @@
     } catch (error) {
       showWarning(t("dbError") + ": " + (error?.message || ""));
       el("startButton").disabled = true;
-      el("importButton").disabled = true;
     }
     registerServiceWorker();
   }

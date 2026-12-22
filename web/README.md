@@ -38,7 +38,7 @@ For an online meeting, place the iPhone near the laptop speaker. MIA records sou
 
 ## Current scope
 
-Implemented: live microphone recording, local IndexedDB storage, recovery of saved chunks, optional local audio import, playback, export, deletion, rename, attaching and reading a transcript, and an English interface designed for iPhone.
+Implemented: live microphone recording, local IndexedDB storage, recovery of saved chunks, optional audio import (Agent tab), playback, export, deletion, rename, attaching and reading a transcript, and an English interface designed for iPhone.
 
 Transcripts are made on the user's own Windows laptop, not in the app: export the recording to `OneDrive › Desktop › MIA › Inbox`, the laptop transcriber writes `<name>.transcript.txt` back to that folder, then tap **Text** on the recording and pick that file. See [the laptop transcriber](../tools/transcriber/README.md).
 

@@ -1830,6 +1830,16 @@
     return job;
   }
 
+  // Renaming a recording also renames its report.
+  async function renameJob(recordId, name) {
+    await ready;
+    const job = state.jobs.find(j => j.recordId === recordId);
+    if (!job) return;
+    job.name = name;
+    await saveJob(job);
+    render();
+  }
+
   // Same instructions MIA's own brain uses (type-aware: meeting, class, field,
   // other), so Claude or ChatGPT writes the report in the same format.
   function summaryText(job) {
@@ -2218,7 +2228,7 @@
   }
 
   // Small hook for tests and screenshots.
-  window.MIAAgent = { saveJob, toast, diag, preSegment, pieceCount, checkNet: () => { renderNet(); probe(); }, renderNet, audioOf: ensureAudio, preReady, openaiKey: getOpenAIKey, busy: () => !!running, state, render, renderMinutes, renderTranscript, transcriber: TRANSCRIBER, addAudio, showView };
+  window.MIAAgent = { saveJob, toast, diag, preSegment, pieceCount, checkNet: () => { renderNet(); probe(); }, renderNet, audioOf: ensureAudio, preReady, openaiKey: getOpenAIKey, busy: () => !!running, state, render, renderMinutes, renderTranscript, transcriber: TRANSCRIBER, addAudio, renameJob, showView };
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);
   else init();
