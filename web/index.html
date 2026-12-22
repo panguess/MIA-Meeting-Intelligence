@@ -448,17 +448,25 @@
     .q-hint{position:absolute;bottom:calc(28px + env(safe-area-inset-bottom));font-size:12px;font-weight:700;color:rgba(255,255,255,.14)}
     body.quiet-on{overflow:hidden}
     .net-bar{display:flex;gap:10px;align-items:center;background:var(--sun);border:var(--line);border-radius:20px;padding:12px 14px;margin:6px 0 4px;font-size:14px;font-weight:700;line-height:1.45}
+    .credit{display:grid;gap:7px;width:100%;margin:12px 0;padding:12px 16px;border:var(--line);border-radius:20px;background:var(--paper);color:var(--ink);font:inherit;text-align:left;cursor:pointer}
+    .credit-head{display:flex;justify-content:space-between;gap:10px;font-size:15px;font-weight:800}.credit-head span{flex:none}
+    .credit-track{display:block;height:14px;border:var(--line);border-radius:999px;background:var(--sand);overflow:hidden}
+    .credit-track i{display:block;height:100%;width:0;background:var(--mint)}
+    .credit small{font-size:12px;line-height:1.4;font-weight:700;color:var(--muted)}
+    .credit[data-level=low]{background:#fff3cf}.credit[data-level=low] i{background:var(--sun)}
+    .credit[data-level=empty]{background:#ffe3dc}.credit[data-level=empty] i{background:var(--coral)}
+    .credit-add{display:flex;gap:8px;margin:8px 0 16px}.credit-add .btn{flex:1}
     .net-bar.hidden{display:none}.net-bar span{flex:1}
     #dimButton{display:block;margin:2px auto 0;color:#fff}
   </style>
 </head>
 <body>
 <main>
- <div class="net-bar hidden" id="netBar" role="status"><span id="netText"></span><button class="row-btn hidden" id="netSetup" type="button">Connect</button><button class="row-btn hidden" id="netCredit" type="button">Top up</button></div>
+ <div class="net-bar hidden" id="netBar" role="status"><span id="netText"></span><button class="row-btn hidden" id="netSetup" type="button">Connect</button></div>
  <div class="view-record">
   <header class="top">
     <div class="avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Record</h1><p class="ver">MIA v0.23.0</p></div>
+    <div class="top-text"><h1>Record</h1><p class="ver">MIA v0.24.0</p></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
   </header>
 
@@ -485,6 +493,12 @@
     <button class="link-btn hidden" id="dimButton" type="button">Quiet screen</button>
     <div class="notice" id="warning" role="alert"></div>
   </section>
+
+  <button class="credit" id="creditBar" type="button" data-level="off">
+    <span class="credit-head"><b id="creditTitle"></b><span id="creditUsd"></span></span>
+    <span class="credit-track" id="creditTrack" aria-hidden="true"><i id="creditFill"></i></span>
+    <small id="creditSub"></small>
+  </button>
 
   <div class="live-box hidden" id="liveBox" aria-live="polite"><span class="live-label"><i></i>Transcript so far</span><div class="level" aria-hidden="true"><span id="levelFill"></span></div><p id="liveText"></p></div>
 
@@ -533,7 +547,7 @@
   <div id="agentHome">
    <header class="top">
     <div class="avatar agent-avatar" aria-hidden="true"><span class="eye"><i></i></span><span class="eye"><i></i></span></div>
-    <div class="top-text"><h1>Agent</h1><p class="ver">MIA v0.23.0</p></div>
+    <div class="top-text"><h1>Agent</h1><p class="ver">MIA v0.24.0</p></div>
     <button class="gear" type="button" data-settings aria-label="Settings"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h10M18 7h2M4 17h4M12 17h8"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg></button>
    </header>
 
@@ -661,6 +675,17 @@
     <button class="btn go" id="compareUse" type="button">Use this brain</button>
    </div>
   </dialog>
+  <dialog class="sheet" id="creditDialog" aria-labelledby="creditHeading">
+   <div class="sheet-head"><h2 id="creditHeading">OpenAI credit</h2><button class="sheet-close" id="creditClose" type="button">Done</button></div>
+   <div class="sheet-body">
+    <p id="creditNow"></p>
+    <div id="creditTop"><strong>I topped up</strong>
+     <div class="credit-add" id="creditAdd"><button class="btn" type="button" data-usd="5">+ $5</button><button class="btn" type="button" data-usd="10">+ $10</button><button class="btn" type="button" data-usd="20">+ $20</button></div></div>
+    <label class="set-label" for="creditExact"><strong id="creditExactLabel"></strong></label>
+    <div class="key-row"><input id="creditExact" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 4.99"><button id="creditSave" type="button">Save</button></div>
+    <p class="row-note">OpenAI doesn't let apps read the balance, so MIA counts the minutes it sends. Other use of the same account isn't included. <a href="https://platform.openai.com/account/billing" target="_blank" rel="noopener">Open OpenAI Billing</a> to top up or check the real balance.</p>
+   </div>
+  </dialog>
   <dialog class="sheet" id="settingsDialog" aria-labelledby="settingsTitle">
    <div class="sheet-head"><h2 id="settingsTitle">Settings</h2><button class="sheet-close" id="settingsClose" type="button">Done</button></div>
    <div class="sheet-body">
@@ -674,12 +699,7 @@
       <div class="key-row"><input id="oaKey" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Paste OpenAI key (sk-…)"><button id="oaSave" type="button">Save</button></div>
       <div class="row-actions"><button class="row-btn" id="oaTest" type="button">Test OpenAI</button><button class="row-btn hidden" id="oaRemove" type="button">Remove key</button></div>
       <p class="row-note" id="oaTestNote"></p>
-      <div class="hidden" id="oaCreditRow">
-       <label class="set-label" for="oaCredit"><strong>Credit left (US$)</strong></label>
-       <div class="key-row"><input id="oaCredit" type="text" inputmode="decimal" autocomplete="off" placeholder="e.g. 4.87"><button id="oaCreditSave" type="button">Save</button></div>
-       <p class="row-note" id="oaCreditNote"></p>
-       <p class="row-note"><a href="https://platform.openai.com/account/billing" target="_blank" rel="noopener">Open OpenAI Billing</a> to see the balance or top up.</p>
-      </div>
+      <button class="row-btn hidden" id="oaCreditOpen" type="button">Update credit</button>
       <label class="row-check hidden" id="oaBrainRow"><input type="checkbox" id="oaBrain"> Also let OpenAI write the reports · about 3-5 THB each</label>
       <p class="row-note">Without it, or if it doesn't answer, Groq's free Whisper transcribes.</p>
      </div></div>
@@ -752,7 +772,7 @@
   <div class="foot">
     <p data-i18n="privacy">Recordings are saved on this iPhone. The audio is sent to OpenAI (if you added a key) or Groq to make the transcript, and the text to Groq to write the minutes. MIA never deletes recordings on its own.</p>
     <p data-i18n="installHint">Tip: in Safari, tap Share → Add to Home Screen to open MIA like an app.</p>
-    <p>MIA prototype · v0.23.0</p>
+    <p>MIA prototype · v0.24.0</p>
   </div>
    </div>
   </dialog>
