@@ -247,6 +247,7 @@
   // iOS Safari can refuse to store a Blob that was itself read from another
   // database (it rejects with no error). Retry once with a fresh in-memory copy.
   async function saveJob(job) {
+    if (job.deleted) return;   // deleted while MIA was still working on it: don't bring it back
     try { return await tx("readwrite", s => s.put(job)); }
     catch (e) {
       if (!(job.audio instanceof Blob)) throw e;
@@ -289,10 +290,10 @@
   }
   function statusOf(job) {
     if (job.minutes) return { label: "Minutes ready", tone: "mint", icon: "check" };
-    if (job.transcript) return { label: "Transcript ready", tone: "sky", icon: "text" };
     if (job.status === "working") return { label: (job.step || "Working") + " · " + Math.round(job.progress || 0) + "%", tone: "sun", icon: "pct" };
-    if (job.status === "error") return { label: "Needs attention", tone: "peach", icon: "alert" };
+    if (job.status === "error") return { label: job.transcriptComplete ? "No report yet" : "Needs attention", tone: "peach", icon: "alert" };
     if (job.status === "paused") return { label: "Paused · " + Math.round(job.progress || 0) + "%", tone: "lilac", icon: "pct" };
+    if (job.transcript) return { label: job.status === "queued" ? "Report is next" : "Transcript ready", tone: "sky", icon: "text" };
     return { label: "Waiting to transcribe", tone: "lilac", icon: "wait" };
   }
   function audioDuration(blob) {
@@ -436,6 +437,20 @@
     return out.join("");
   }
 
+  // Numbers, names and times in the report that the transcript doesn't have,
+  // listed openly above the report so the user knows what to check.
+  const checked = { minutes: null, transcript: null, found: [] };
+  function reportCheck(job) {
+    if (checked.minutes !== job.minutes || checked.transcript !== job.transcript) Object.assign(checked, { minutes: job.minutes, transcript: job.transcript, found: window.MIAAccuracy.checkReport(job.minutes, job.transcript) });
+    return checked.found;
+  }
+  function checkNote(job) {
+    const found = reportCheck(job);
+    if (!found.length) return "";
+    return '<p class="check-note"><b>Please check ' + (found.length === 1 ? "1 detail" : found.length + " details") + ".</b> Not found in the transcript: " +
+      found.slice(0, 12).map(x => '<span class="verify">' + esc(x.text) + "</span>").join(" ") + (found.length > 12 ? " and " + (found.length - 12) + " more" : "") + "</p>";
+  }
+
   function minutesStats(md) {
     const section = name => {
       const m = String(md).split(/\n(?=#{1,4}\s)/).find(s => new RegExp("^#{1,4}\\s*" + name, "i").test(s.trim()));
@@ -508,10 +523,14 @@
     $("detailPill").textContent = s.label;
     $("detailPill").className = "detail-pill " + s.tone;
     $("detailMeta").textContent = [fmtDate(job.createdAt), fmtDur(job.duration), "Thai + English"].filter(Boolean).join(" · ");
-    $("jobWarn").textContent = (job.warnings || []).map(w => "⚠ " + w).join("\n");
-    $("jobWarn").classList.toggle("hidden", !(job.warnings || []).length);
-
     const done = !!job.transcript && (job.transcriptComplete || job.status === "done");
+    // Say why there is no report, on both tabs: the transcript alone looks finished.
+    const warns = [...(job.warnings || [])];
+    if (done && !job.minutes && job.error && (job.status === "error" || job.status === "paused")) warns.unshift((job.status === "error" ? "The report isn't written yet. Tap Minutes to try again. " : "") + job.error);
+    if (done && job.status === "working" && waitNote && net.ok) warns.unshift(waitNote);
+    $("jobWarn").textContent = warns.map(w => "⚠ " + w).join("\n");
+    $("jobWarn").classList.toggle("hidden", !warns.length);
+
     $("detailWorking").classList.toggle("hidden", done);
     $("detailTabs").classList.toggle("hidden", !done);
     $("detailResult").classList.toggle("hidden", !done);
@@ -572,7 +591,7 @@
       const busy = job.status === "working";
       $("writeMinutes").classList.toggle("hidden", busy);
       $("writeMinutes").textContent = TRANSCRIBER.ready ? (busy ? "Writing…" : "Write minutes now") : "Set up Groq · free";
-      $("minutesEmptyTitle").textContent = busy ? (!net.ok ? net.msg : waitNote || stepLine(job)) : "No minutes yet";
+      $("minutesEmptyTitle").textContent = busy ? (!net.ok ? net.msg : waitNote || stepLine(job)) : job.status === "error" ? "The report couldn't be written" : "No minutes yet";
       $("writeMinutes").classList.toggle("hidden", busy && !job.stuck);
       if (busy && job.stuck) $("writeMinutes").textContent = "Taking long · Retry";
       $("minutesFilled").classList.toggle("hidden", !has);
@@ -581,7 +600,7 @@
         $("statDecisions").textContent = st.decisions;
         $("statActions").textContent = st.actions;
         $("statRisks").textContent = st.risks;
-        $("minutesBody").innerHTML = renderMinutes(job.minutes);
+        $("minutesBody").innerHTML = checkNote(job) + renderMinutes(job.minutes);
         const kind = job.detectedKind || (job.kind && job.kind !== "auto" ? job.kind : "meeting");
         for (const x of $("jobKind").querySelectorAll("button")) x.setAttribute("aria-pressed", String(x.dataset.kind === kind));
         $("kindNote").textContent = (job.kind && job.kind !== "auto" ? "Set by you" : "Auto-detected") + (job.engine ? " · Heard by " + earsName(job.engine) : "");
@@ -659,6 +678,7 @@
   class LimitError extends Error { constructor(till) { super(limitMsg(till)); this.till = till; } }
   class ModelError extends Error {}
   class TooLargeError extends Error {}
+  class BusyError extends Error {}      // Groq has an outage: worth trying again later
   const limits = {};   // model -> time when it can be used again
   const limitedFor = m => Math.max(0, (limits[m] || 0) - Date.now());
   // "Please try again in 7m12.5s", "1h2m3s", "350ms"
@@ -726,7 +746,7 @@
         throw new LimitError(limits[model]);
       }
       if (res.status >= 500) {
-        if (++busy > 6) throw new Error("Groq is having problems right now. Try again in a few minutes.");
+        if (++busy > 6) throw new BusyError("Groq is having problems right now. Try again in a few minutes.");
         setWaitNote("Groq is busy. Retrying…"); await sleep(4000 * busy); setWaitNote("");
         continue;
       }
@@ -795,25 +815,28 @@
   async function splitAudio(blob) {
     try {
       const audio = await decode16k(blob);
-      const rate = audio.sampleRate, size = PART_SECONDS * rate;
+      const rate = audio.sampleRate;
       const chans = [...Array(audio.numberOfChannels)].map((_, c) => audio.getChannelData(c));
+      // Parts end in a pause, not in the middle of a word.
+      const cuts = window.MIAAccuracy.quietCuts(chans[0], rate, PART_SECONDS);
       return {
         duration: audio.duration,
-        count: Math.max(1, Math.ceil(audio.length / size)),
+        count: cuts.length - 1,
         part(i) {
-          const start = i * size, end = Math.min(audio.length, start + size);
+          const start = cuts[i], end = cuts[i + 1];
           const mono = new Float32Array(end - start);
           for (const ch of chans) for (let j = 0; j < mono.length; j++) mono[j] += ch[start + j] / chans.length;
           // Quiet recordings: lift the level so the ears hear soft speech better.
           let peak = 0; for (let j = 0; j < mono.length; j++) { const a = Math.abs(mono[j]); if (a > peak) peak = a; }
-          if (peak > 0.001 && peak < 0.5) { const g = Math.min(10, 0.9 / peak); for (let j = 0; j < mono.length; j++) mono[j] *= g; }
-          return { blob: wav(mono, rate), offset: i * PART_SECONDS, samples: mono, rate };
+          let gain = 1;
+          if (peak > 0.001 && peak < 0.5) { gain = Math.min(10, 0.9 / peak); for (let j = 0; j < mono.length; j++) mono[j] *= gain; }
+          return { blob: wav(mono, rate), offset: start / rate, samples: mono, rate, gain, end: end / rate };
         }
       };
     } catch (e) {
       diag("Couldn't decode audio (" + (e && (e.name || e.message)) + "), " + (blob.type || "?") + ", " + blob.size + " bytes; sending it whole");
       if (blob.size > DIRECT_UPLOAD_MAX) throw new Error("This iPhone couldn't open this audio file. Try exporting it as m4a, or split it into shorter files.");
-      return { duration: 0, count: 1, part: () => ({ blob, offset: 0, name: "audio" }) };
+      return { whole: true, duration: 0, count: 1, part: () => ({ blob, offset: 0, name: "audio" }) };
     }
   }
 
@@ -888,6 +911,9 @@
     renderNet();
   }
   const isNoCredit = (status, err) => status === 402 || (status === 429 || status === 403 || status === 400) && /insufficient_quota|exceeded your current quota|billing|credit/i.test([err && err.message, err && err.code, err && err.type].join(" "));
+  const OA_PROMPT = "A business meeting in Thai. English business terms are kept in English, e.g. risk, KPI, audit, compliance, deadline.";
+  // On unclear audio a transcriber can repeat its instructions: that isn't speech.
+  const notEcho = text => { const t = text.trim(); return t.length > 20 && OA_PROMPT.includes(t) ? "" : t; };
   // seconds: length of the audio, for the credit estimate.
   async function openaiFile(blob, seconds, attempt = 0) {
     const form = new FormData();
@@ -898,7 +924,7 @@
     // gpt-transcribe takes several languages and a list of terms; older models take one language.
     if (/^gpt-transcribe/i.test(model)) {
       form.append("languages[]", "th"); form.append("languages[]", "en");
-      form.append("prompt", "A business meeting in Thai. English business terms are kept in English, e.g. risk, KPI, audit, compliance, deadline.");
+      form.append("prompt", OA_PROMPT);
       for (const k of terms.split(/[,\n]+/).map(x => x.replace(/[<>]/g, "").trim()).filter(Boolean).slice(0, 40)) form.append("keywords[]", k);
     } else {
       form.append("language", "th");
@@ -926,22 +952,27 @@
     if (res.status === 401) throw new Error("OpenAI didn't accept the key");
     if (!res.ok) throw new Error(msg || "OpenAI " + res.status);
     creditUsed((seconds || 0) / 60 * oaPerMinute(model));
-    return (data.text || "").trim();
+    return notEcho(data.text || "");
   }
-  // 30-second pieces, 4 at a time: fine time stamps and fast on long meetings.
+  // Pieces of at most 30 seconds, 4 at a time: fine time stamps and fast on long
+  // meetings. OpenAI's guide: splitting in the middle of a sentence loses
+  // context and accuracy, so each piece ends in a pause. Silent pieces are not
+  // sent: nothing to hear, and transcribers invent words for them.
   async function openaiPart(p, seconds) {
     // Not decodable on this iPhone: OpenAI reads the original m4a itself.
     if (!p.samples) { const text = await openaiFile(p.blob, seconds); return text ? "[" + stamp(p.offset) + "] " + text : ""; }
-    const step = 30 * p.rate, jobs = [];
-    for (let s = 0, k = 0; s < p.samples.length; s += step, k++) jobs.push({ k, s });
+    const { quietCuts, isSilent } = window.MIAAccuracy;
+    const cuts = quietCuts(p.samples, p.rate, 30), jobs = [];
+    for (let k = 0; k < cuts.length - 1; k++) jobs.push({ k, s: cuts[k], e: cuts[k + 1] });
     const out = new Array(jobs.length);
     let next = 0;
     const worker = async () => {
       while (next < jobs.length) {
         const j = jobs[next++];
-        const cut = p.samples.subarray(j.s, Math.min(p.samples.length, j.s + step));
+        const cut = p.samples.subarray(j.s, j.e);
+        if (isSilent(cut, p.rate, p.gain)) { out[j.k] = ""; continue; }
         const text = await openaiFile(wav(cut, p.rate), cut.length / p.rate);
-        out[j.k] = text ? "[" + stamp(p.offset + j.k * 30) + "] " + text : "";
+        out[j.k] = text ? "[" + stamp(p.offset + j.s / p.rate) + "] " + text : "";
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
@@ -1012,12 +1043,15 @@
   //   polish: fixes the transcript. Optional: gives up (keeps the raw text)
   //           rather than wait, and leaves daily budget for the report.
   //   small:  quick decisions, on the second model first.
+  //   notesLast: notes taken after Stop, on the second model first. On the best
+  //           model they would use up its free minute, and the report would
+  //           have to wait for the next one.
   const POLISH_TOKENS = 120000, POLISH_REQUESTS = 50;
   async function think(use, system, user, maxTokens, effort, used) {
     let empty = 0;
     for (;;) {
       const main = useModel("groqLlm"), alt = useModel("groqAlt");
-      let list = use === "report" ? [reportModel(), main, alt, "openai/gpt-oss-20b"] : use === "small" || use === "polishLast" ? [alt, main] : [main, alt];
+      let list = use === "report" ? [reportModel(), main, alt, "openai/gpt-oss-20b"] : use === "small" || use === "polishLast" || use === "notesLast" ? [alt, main] : [main, alt];
       if (use === "polish" || use === "polishLast") { const x = usage().m[main]; if (x && (x.t > POLISH_TOKENS || x.r > POLISH_REQUESTS)) list = [alt]; }
       list = [...new Set(list)];
       const best = list[0], free = list.find(m => !limitedFor(m));
@@ -1139,7 +1173,7 @@
       const out = (await think("small", CLASSIFY_PROMPT, sample, 400, "low")).toLowerCase();
       const m = out.match(/\b(meeting|talk|field|story|other)\b/);
       if (m) return m[1];
-    } catch {}
+    } catch (e) { if (e instanceof BusyError) throw e; }   // no point asking for the report either
     return "";
   }
 
@@ -1262,19 +1296,19 @@
     if (transcript.length <= ONE_SHOT_CHARS) return takeType(job, await think("report", prompt, "Transcript:\n" + transcript, 3600, "medium", wrote));
     let notes, tail = "";
     // ~6,000-character pieces of transcript → short notes.
-    const noteAll = async text => {
+    const noteAll = async (text, use = "notes") => {
       const pieces = [];
       let cur = "";
       for (const l of text.split("\n")) { if (cur && (cur + l).length > 6000) { pieces.push(cur); cur = ""; } cur += l + "\n"; }
       if (cur.trim()) pieces.push(cur);
       const out = [];
-      for (const p of pieces) out.push(await think("notes", PART_PROMPT, "One part of the transcript:\n" + p, 800, "low"));
+      for (const p of pieces) out.push(await think(use, PART_PROMPT, "One part of the transcript:\n" + p, 800, "low"));
       return out;
     };
     if (job.preNotes && job.preNotes.length) {
       // Notes were already taken while recording; only the end is left.
       notes = [...job.preNotes]; tail = job.preTail || "";
-      if (tail.length > 3500) { notes.push(...await noteAll(tail)); tail = ""; }
+      if (tail.length > 3500) { notes.push(...await noteAll(tail, "notesLast")); tail = ""; }
     } else if ((job.parts || []).some(p => p && p.notes)) notes = job.parts.map(p => p.notes || "").filter(Boolean);
     else notes = await noteAll(transcript);
     for (let round = 0, target = NOTES_BATCH_CHARS; ; round++) {
@@ -1286,7 +1320,7 @@
       } catch (e) {
         if (!(e instanceof TooLargeError) || round >= 6) throw e;
         target = Math.round(target * 0.7);
-        if (tail) { notes.push(...await noteAll(tail)); tail = ""; }
+        if (tail) { notes.push(...await noteAll(tail, "notesLast")); tail = ""; }
         else if (notes.length === 1) notes = [await think("notes", PART_PROMPT, "Shorten these notes. Keep every decision, action, risk, number and (mm:ss) time:\n\n" + notes[0], 800, "low")];
       }
     }
@@ -1307,9 +1341,15 @@
     return out;
   }
 
+  // The finished report and its settings, kept until a rewrite has succeeded.
+  function keepBefore(job) {
+    if (job.minutes) job.before = { minutes: job.minutes, outLang: job.outLang, kind: job.kind, detectedKind: job.detectedKind, pasted: job.pasted, brainModel: job.brainModel, warnings: [...(job.warnings || [])] };
+  }
+
   let running = null;
   // Like a chat app: Record -> Stop -> the summary appears by itself.
   function showResult(job) {
+    if (job.deleted) return;
     if (state.openId === job.id) {
       state.tab = "minutes";
       if (document.body.dataset.view === "agent") window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1471,17 +1511,18 @@
         await runSeg(P, i);
         if (window.MIAPreview) window.MIAPreview(P.rid, preText(P.rid));
         if (P.onStep) P.onStep();
-        if (!P.final) await takeNotes(P);
+        if (!P.final && !P.stopped) await takeNotes(P);
       }
     })().finally(() => { P.pumping = null; });
     return P.pumping;
   }
   // partial = the piece still being recorded, saved now and then in case MIA closes.
-  async function preSegment(rid, idx, blob, offset, partial) {
+  async function preSegment(rid, idx, blob, offset, partial, last) {
     if (!rid) return;
     let S = null;
     if (!partial) {
       const P = pre[rid] = pre[rid] || newP(rid);
+      if (last) P.stopped = true;   // Stop was tapped: the rest of the notes come with the report
       if (idx === 0) saveMeta(P);
       S = P.segs[idx] = { offset, text: null, tries: 0, blob };
       pump(P).catch(e => diag(why(e, "Background transcription")));
@@ -1535,6 +1576,7 @@
   // "Taking longer than usual" note with Retry appears.
   let ticker = null;
   function setStep(job, label, from, to, typicalSec) {
+    if (job.deleted) throw new Error("The job was deleted.");   // stops the work, and any paid listening
     job.step = label; job.stepFrom = from; job.stepTo = to; job.stepSec = typicalSec || 20; job.stepAt = Date.now();
     job.progress = Math.max(job.progress || 0, from);
     if (job.background) return;
@@ -1653,9 +1695,13 @@
         if (job.parts[i].text == null) {
           setStep(job, tag + (getOpenAIKey() && oa.rest < Date.now() ? "Listening (OpenAI)" : "Listening (Whisper)"), pr(i, 0), pr(i, 0.6), 30);
           const p = split.part(i);
-          await listenPart(job, p, job.parts[i], tag, pr(i, 0.6), pr(i, long ? 0.85 : 1));
+          try { await listenPart(job, p, job.parts[i], tag, pr(i, 0.6), pr(i, long ? 0.85 : 1)); }
+          catch (e) {
+            if (split.whole && /valid media|could not process|decode|unsupported|corrupt|invalid file/i.test(e && e.message || "")) throw new Error("This file isn't audio that MIA can read. Choose an m4a, mp3 or wav file.");
+            throw e;
+          }
           stepsDone++;
-          job.heard = stamp(Math.min(job.duration || Infinity, (i + 1) * PART_SECONDS));
+          job.heard = stamp(Math.min(job.duration || Infinity, p.end || (i + 1) * PART_SECONDS));
           const lines = job.parts[i].text.split("\n");
           job.preview = lines[lines.length - 1] || job.preview;
         }
@@ -1686,6 +1732,17 @@
     } catch (e) {
       job.status = "error"; job.stage = "";
       job.error = e && e.message ? e.message : "Something went wrong.";
+      if (job.before && !job.deleted) {
+        // A finished report was being rewritten: put it back instead of losing it.
+        Object.assign(job, job.before, { before: null, status: "done", progress: 100, error: "" });
+        warnJob(job, "Couldn't rewrite the report, so the earlier one is kept. (" + (e && e.message || "error") + ")");
+        toast("Couldn't rewrite the report. The earlier one is kept.");
+      } else if (e instanceof BusyError && (job.autoRuns || 0) < 3) {
+        job.status = "paused";
+        job.error = "Groq is having problems right now. Everything is saved, and MIA tries again by itself in about 3 minutes.";
+        const again = () => running ? setTimeout(again, 30000) : autoContinue();
+        setTimeout(again, 180000);
+      }
       diag("Job failed: " + job.error);
       await saveJob(job);
       if (e instanceof KeyError) openSetup(job.error);
@@ -1693,6 +1750,7 @@
       running = null;
       waitNote = "";
       if (job.status === "done") job.autoRuns = 0;
+      if (job.before && job.minutes) { job.before = null; saveJob(job).catch(() => {}); }
       keepAwake(false);
       render(); renderNet();
       // Start the next recording that was waiting its turn.
@@ -1771,6 +1829,7 @@
   // ---------- actions ----------
   async function addFile(file) {
     if (!file) return;
+    if (!file.size) return toast("This file is empty, or the phone hasn't downloaded it yet. Open it once in Files, then choose it again.");
     const name = file.name.replace(/\.[a-z0-9]+$/i, "").slice(0, 80) || "Meeting " + fmtDate(Date.now());
     return addAudio(file, name, {});
   }
@@ -1959,8 +2018,8 @@
   async function removeJob() {
     const job = state.jobs.find(j => j.id === state.openId);
     if (!job || !window.confirm("Delete this job? The audio, transcript and minutes will be removed from MIA.")) return;
-    await deleteJob(job.id);
-    for (const id of job.childIds || []) await deleteJob(id);
+    const gone = state.jobs.filter(j => j.id === job.id || j.parentId === job.id);
+    for (const j of gone) { j.deleted = true; await deleteJob(j.id); if (j.preId) dropPieces(j.preId); }
     state.jobs = state.jobs.filter(j => j.id !== job.id && j.parentId !== job.id);
     state.openId = null;
     render();
@@ -2011,6 +2070,7 @@
       if (!b || !job || job.status === "working") return;
       const cur = job.outLang || (job.lang === "en" ? "en" : "th");
       if (cur === b.dataset.out) return;
+      keepBefore(job);
       job.outLang = b.dataset.out;
       job.minutes = "";
       await saveJob(job);
@@ -2024,6 +2084,7 @@
       const job = state.jobs.find(j => j.id === state.openId);
       if (!b || !job || job.status === "working") return;
       if ((job.detectedKind || job.kind) === b.dataset.kind) return;
+      keepBefore(job);
       job.kind = b.dataset.kind; job.detectedKind = b.dataset.kind;
       job.minutes = "";
       await saveJob(job);

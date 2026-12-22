@@ -299,6 +299,7 @@
     .compare-tabs{display:flex;flex-wrap:wrap;margin:8px 0 12px}
     .compare-tabs button{min-width:0;font-size:13px}
     .verify{display:inline-block;font-size:11px;font-weight:800;color:#8f2b1c;background:#ffe1da;border-radius:6px;padding:0 6px;vertical-align:1px}
+    .check-note{font-size:13px;line-height:1.7;background:#fff6e0;border-radius:14px;padding:10px 12px;margin:0 0 10px}
     .table-box{overflow-x:auto;border:var(--line);border-radius:16px;margin:4px 0 8px}
     .minutes table{border-collapse:collapse;width:100%;font-size:14px}
     .minutes th{background:var(--sun);text-align:left;font-weight:800;padding:8px 10px;border-bottom:var(--line);white-space:nowrap}
@@ -395,6 +396,8 @@
     .set-note strong{color:var(--ink)}
     .opt-row{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:12px}
     .opt-row .pill-toggle button{min-width:0;min-height:36px;padding:0 12px;font-size:13px}
+    .opt-row .pill-toggle{max-width:100%;flex:0 1 auto}
+    @media (max-width:360px){.opt-row .pill-toggle{gap:0}.opt-row .pill-toggle button{padding:0 7px}.bar .btn{font-size:14px;padding:0 6px;gap:5px}.bar .btn svg{display:none}.export-row{flex-wrap:wrap}.export-row .btn{min-width:0;padding:0 8px;font-size:15px}}
     .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
     .top .ver{display:block;font:inherit;font-size:12px;font-weight:800;margin:-6px -10px -10px;padding:6px 10px 10px;border:0;background:none;color:var(--muted);text-align:left;cursor:pointer}
     .release-now{margin:0 0 18px;font-size:16px;font-weight:800}
@@ -442,6 +445,9 @@
     #liveText{margin:4px 0 0;font-size:15px;font-weight:700;line-height:1.5;max-height:4.5em;overflow:hidden;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical}
     .improve{display:block;margin:4px auto 12px}
     .seek{border:0;background:var(--cream);border-radius:8px;padding:0 6px;margin-left:4px;font:inherit;font-size:12px;font-weight:800;color:var(--muted);text-decoration:underline}
+    /* A bigger touch area than the small text, without moving anything. */
+    .seek,.t-meta button{position:relative}
+    .seek::after,.t-meta button::after{content:"";position:absolute;inset:-9px -6px}
     .line.seek-hit{background:var(--lilac);border-radius:10px;transition:background .3s}
     .quiet{position:fixed;inset:0;z-index:50;background:#000;color:rgba(255,255,255,.3);display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;cursor:pointer;-webkit-tap-highlight-color:transparent;user-select:none}
     .quiet.hidden{display:none}
@@ -807,6 +813,7 @@
 
 <script src="./release.js" defer></script>
 <script src="./app.js" defer></script>
+<script src="./accuracy.js" defer></script>
 <script src="./agent.js" defer></script>
 <script src="./backup.js" defer></script>
 <script src="./quiet.js" defer></script>
